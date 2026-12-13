@@ -1,4 +1,5 @@
 <script setup lang="ts">
+  import { useMediaQuery } from "@vueuse/core";
   import {
     Search,
     FileSpreadsheet,
@@ -28,9 +29,28 @@
     Undo2,
     ScanLine,
     MessageSquare,
+    ArrowUpDown,
+    ArrowUp,
+    ArrowDown,
+    SlidersHorizontal,
   } from "lucide-vue-next";
   import { ref, computed, watch } from "vue";
   import { toast } from "vue-sonner";
+  import {
+    SORT_OPTIONS,
+    activeFilterCount,
+    defaultSubmissionFilters,
+    filterSubmissions,
+    filtersFromQuery,
+    filtersToQuery,
+    paymentState,
+    resolveDateWindow,
+    submitterName,
+    sortSubmissions,
+    type DatePreset,
+    type PaymentFilter,
+    type SubmissionFilters,
+  } from "~~/shared/utils/submission-filters";
 
   import { NuxtLink } from "#components";
   import { authHeaders } from "~/lib/auth-client";
@@ -56,25 +76,20 @@
   const error = ref<string | null>(null);
 
   const activeTab = ref("active");
-  const filtersVisible = ref(true);
 
-  const filters = ref({
-    search: "",
-    status: "all",
-    dispatchStatus: "all",
-    checkin: "all",
-    batchId: "all",
-    dateRange: {
-      start: "",
-      end: "",
-    },
-    priceRange: {
-      min: "",
-      max: "",
-    },
-    hasStoreItems: "all",
-    sortBy: "submittedAt",
-    sortOrder: "desc",
+  // Filters live in the URL so a refresh or a shared link shows the same view.
+  const router = useRouter();
+  const filters = ref<SubmissionFilters>(filtersFromQuery(route.query));
+  const moreFiltersOpen = ref(
+    ["dispatchStatus", "checkin", "batchId", "hasStoreItems", "amountMin", "amountMax"].some(
+      (k) => k in route.query,
+    ),
+  );
+  const searchInput = ref(filters.value.search);
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  watch(searchInput, (v) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => (filters.value.search = v), 200);
   });
 
   const { data: form } = await useFetch(`/api/forms/${route.params.id}`, {
@@ -94,7 +109,6 @@
     headers: {
       ...(await authHeaders()),
     },
-    query: filters,
     server: false,
   });
 
@@ -130,108 +144,142 @@
     return response?.value || "";
   };
 
+  const dateWindow = computed(() => resolveDateWindow(filters.value));
+
+  /** Rows matching every filter except the payment tab, so the tabs can show live counts. */
+  const baseFiltered = computed(() =>
+    filterSubmissions(submissions.value?.data ?? [], filters.value, dateWindow.value, false),
+  );
+
   const filteredSubmissions = computed(() => {
-    if (!submissions.value?.data) return [];
-    let filtered = [...submissions.value.data];
-
-    if (filters.value.search) {
-      const searchTerm = filters.value.search.toLowerCase();
-      filtered = filtered.filter((submission) => {
-        const basicMatch =
-          submission.submitter?.name?.toLowerCase().includes(searchTerm) ||
-          submission.submitter?.email?.toLowerCase().includes(searchTerm) ||
-          submission.id.toLowerCase().includes(searchTerm) ||
-          submission.status?.toLowerCase().includes(searchTerm);
-        const fieldMatch =
-          submission.responses?.some((response) =>
-            response.value?.toString().toLowerCase().includes(searchTerm),
-          ) || false;
-        return basicMatch || fieldMatch;
-      });
-    }
-
-    if (filters.value.status !== "all") {
-      filtered = filtered.filter((s) => s.status === filters.value.status);
-    }
-
-    if (filters.value.dispatchStatus !== "all") {
-      filtered = filtered.filter((s) => {
-        const dStatus = s.dispatch?.status || "none";
-        return dStatus === filters.value.dispatchStatus;
-      });
-    }
-
-    if (filters.value.checkin !== "all") {
-      filtered = filtered.filter((s) => {
-        const checkedIn = !!s.metadata?.checkin?.checkedInAt;
-        return filters.value.checkin === "checked_in" ? checkedIn : !checkedIn;
-      });
-    }
-
-    if (filters.value.batchId !== "all") {
-      filtered = filtered.filter((s) => {
-        if (filters.value.batchId === "unbatched") return !s.dispatch?.batchId;
-        return s.dispatch?.batchId === filters.value.batchId;
-      });
-    }
-
-    if (filters.value.dateRange.start) {
-      const startDate = new Date(filters.value.dateRange.start);
-      filtered = filtered.filter((s) => new Date(s.submittedAt) >= startDate);
-    }
-
-    if (filters.value.dateRange.end) {
-      const endDate = new Date(filters.value.dateRange.end);
-      endDate.setHours(23, 59, 59, 999);
-      filtered = filtered.filter((s) => new Date(s.submittedAt) <= endDate);
-    }
-
-    if (filters.value.priceRange.min) {
-      filtered = filtered.filter(
-        (s) => (s.totals?.total ?? s.pricePaid ?? 0) >= parseFloat(filters.value.priceRange.min),
-      );
-    }
-
-    if (filters.value.priceRange.max) {
-      filtered = filtered.filter(
-        (s) => (s.totals?.total ?? s.pricePaid ?? 0) <= parseFloat(filters.value.priceRange.max),
-      );
-    }
-
-    if (filters.value.hasStoreItems !== "all") {
-      const hasItems = filters.value.hasStoreItems === "yes";
-      filtered = filtered.filter((s) => {
-        const hasStoreItems = s.storeResponses?.length > 0;
-        return hasItems ? hasStoreItems : !hasStoreItems;
-      });
-    }
-
-    filtered.sort((a, b) => {
-      let aValue, bValue;
-      switch (filters.value.sortBy) {
-        case "submittedAt":
-          aValue = new Date(a.submittedAt);
-          bValue = new Date(b.submittedAt);
-          break;
-        case "pricePaid":
-          aValue = a.totals?.amountPaid ?? 0;
-          bValue = b.totals?.amountPaid ?? 0;
-          break;
-        case "status":
-          aValue = a.status;
-          bValue = b.status;
-          break;
-        default:
-          aValue = a.submittedAt;
-          bValue = b.submittedAt;
-      }
-      if (aValue < bValue) return filters.value.sortOrder === "asc" ? -1 : 1;
-      if (aValue > bValue) return filters.value.sortOrder === "asc" ? 1 : -1;
-      return 0;
-    });
-
-    return filtered;
+    const rows =
+      filters.value.payment === "all"
+        ? baseFiltered.value
+        : baseFiltered.value.filter((s) => paymentState(s) === filters.value.payment);
+    return sortSubmissions(rows, filters.value.sort);
   });
+
+  const paymentTabs = computed(() => {
+    const counts: Record<string, number> = { all: baseFiltered.value.length };
+    for (const s of baseFiltered.value) {
+      const k = paymentState(s);
+      counts[k] = (counts[k] ?? 0) + 1;
+    }
+    const tabs: { value: PaymentFilter; label: string; dot: string }[] = [
+      { value: "all", label: "All", dot: "" },
+      { value: "paid", label: "Paid", dot: "bg-emerald-500" },
+      { value: "awaiting", label: "Awaiting payment", dot: "bg-amber-400" },
+      { value: "failed", label: "Payment failed", dot: "bg-red-500" },
+      { value: "free", label: "Free", dot: "bg-slate-400" },
+      { value: "group", label: "Group", dot: "bg-blue-500" },
+    ];
+    // Hide tabs that can never match this form, but keep the selected one visible.
+    return tabs
+      .map((t) => ({ ...t, count: counts[t.value] ?? 0 }))
+      .filter(
+        (t) =>
+          t.value === "all" ||
+          t.count > 0 ||
+          t.value === filters.value.payment ||
+          (t.value === "failed" && Number(form.value?.price) > 0),
+      );
+  });
+
+  const datePresets: { value: DatePreset; label: string }[] = [
+    { value: "any", label: "Any time" },
+    { value: "today", label: "Today" },
+    { value: "7d", label: "Last 7 days" },
+    { value: "30d", label: "Last 30 days" },
+    { value: "custom", label: "Custom" },
+  ];
+
+  const filterCount = computed(() => activeFilterCount(filters.value));
+  const sortLabel = computed(
+    () => SORT_OPTIONS.find((o) => o.value === filters.value.sort)?.label ?? "",
+  );
+
+  /** Header click: toggle between the two directions of the same column. */
+  const toggleSort = (column: "submitted" | "amount") => {
+    const f = filters.value;
+    if (column === "submitted") f.sort = f.sort === "newest" ? "oldest" : "newest";
+    else f.sort = f.sort === "amount_desc" ? "amount_asc" : "amount_desc";
+  };
+
+  // Chips describing each active filter, each removable on its own.
+  const activeChips = computed(() => {
+    const f = filters.value;
+    const d = defaultSubmissionFilters();
+    const chips: { key: string; label: string; clear: () => void }[] = [];
+    if (f.search)
+      chips.push({
+        key: "search",
+        label: `“${f.search}”`,
+        clear: () => (searchInput.value = f.search = ""),
+      });
+    if (f.payment !== "all")
+      chips.push({
+        key: "payment",
+        label: paymentTabs.value.find((t) => t.value === f.payment)?.label ?? f.payment,
+        clear: () => (f.payment = "all"),
+      });
+    if (f.datePreset !== "any") {
+      const what = f.dateField === "completedAt" ? "Paid" : "Submitted";
+      const label =
+        f.datePreset === "custom"
+          ? `${what} ${f.dateStart || "…"} → ${f.dateEnd || "…"}`
+          : `${what} ${datePresets.find((p) => p.value === f.datePreset)?.label.toLowerCase()}`;
+      chips.push({
+        key: "date",
+        label,
+        clear: () => Object.assign(f, { datePreset: "any", dateStart: "", dateEnd: "" }),
+      });
+    }
+    const labels: Record<string, Record<string, string>> = {
+      dispatchStatus: { none: "Not dispatched", dispatched: "Dispatched", delivered: "Delivered" },
+      checkin: { checked_in: "Checked in", not_checked_in: "Not checked in" },
+      hasStoreItems: { yes: "With products", no: "Without products" },
+    };
+    for (const k of ["dispatchStatus", "checkin", "hasStoreItems"] as const) {
+      if (f[k] !== d[k])
+        chips.push({ key: k, label: labels[k][f[k]] ?? f[k], clear: () => ((f as any)[k] = d[k]) });
+    }
+    if (f.batchId !== "all")
+      chips.push({
+        key: "batch",
+        label:
+          f.batchId === "unbatched"
+            ? "Unbatched"
+            : `Batch: ${batches.value?.find((b: any) => b.id === f.batchId)?.name ?? "…"}`,
+        clear: () => (f.batchId = "all"),
+      });
+    if (f.amountMin || f.amountMax)
+      chips.push({
+        key: "amount",
+        label: `KES ${f.amountMin || "0"} – ${f.amountMax || "any"}`,
+        clear: () => Object.assign(f, { amountMin: "", amountMax: "" }),
+      });
+    return chips;
+  });
+
+  const relativeTime = (iso: string) => {
+    const diff = (Date.now() - new Date(iso).getTime()) / 1000;
+    if (diff < 60) return "just now";
+    if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} h ago`;
+    if (diff < 7 * 86400) return `${Math.floor(diff / 86400)} d ago`;
+    return new Date(iso).toLocaleDateString(undefined, {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    });
+  };
+  const fullDate = (iso?: string | null) =>
+    iso
+      ? new Date(iso).toLocaleString(undefined, {
+          dateStyle: "medium",
+          timeStyle: "short",
+        })
+      : "";
 
   // Money figures come from `totals`, computed server-side from completed M-Pesa payments.
   // `pricePaid` is the amount charged (set before payment), so it is never summed as revenue.
@@ -244,6 +292,7 @@
       failedPayment: 0,
       awaitingPayment: 0,
       outstanding: 0,
+      failedAmount: 0,
       revenue: 0,
       formFeeRevenue: 0,
       productRevenue: 0,
@@ -258,10 +307,11 @@
       if (s.status === "completed") out.completed++;
       if (s.status === "pending" || s.status === "processing") out.pending++;
       if (t.paymentStatus === "failed") out.failedPayment++;
-      if (["unpaid", "partial", "failed"].includes(t.paymentStatus)) {
+      if (t.paymentStatus === "unpaid" || t.paymentStatus === "partial") {
         out.awaitingPayment++;
         out.outstanding += t.balance ?? 0;
       }
+      if (t.paymentStatus === "failed") out.failedAmount += t.balance ?? 0;
       const paid = t.amountPaid ?? 0;
       out.revenue += paid;
       const toProducts = Math.min(paid, t.productsTotal ?? 0);
@@ -303,6 +353,8 @@
     };
 
   const currentPage = ref(1);
+  // Phones get a card list; the wide table needs room.
+  const isMobile = useMediaQuery("(max-width: 767px)");
   const itemsPerPage = ref(10);
 
   const paginatedSubmissions = computed(() => {
@@ -315,33 +367,25 @@
     Math.ceil(filteredSubmissions.value.length / itemsPerPage.value),
   );
 
-  watch(
-    filters,
-    () => {
-      currentPage.value = 1;
-      refresh();
-    },
-    { deep: true },
-  );
-
   const formatCurrency = (amount: number) => {
     return `KES ${Math.round(amount || 0).toLocaleString()}`;
   };
 
   const clearFilters = () => {
-    filters.value = {
-      search: "",
-      status: "all",
-      dispatchStatus: "all",
-      checkin: "all",
-      batchId: "all",
-      dateRange: { start: "", end: "" },
-      priceRange: { min: "", max: "" },
-      hasStoreItems: "all",
-      sortBy: "submittedAt",
-      sortOrder: "desc",
-    };
+    // Keep the chosen sort; only filters are cleared.
+    filters.value = { ...defaultSubmissionFilters(), sort: filters.value.sort };
+    searchInput.value = "";
   };
+
+  // Mirror filters into the URL and go back to page 1 whenever they change.
+  watch(
+    filters,
+    (f) => {
+      currentPage.value = 1;
+      router.replace({ query: filtersToQuery(f) });
+    },
+    { deep: true },
+  );
 
   const formatFieldValue = (value, fieldType) => {
     if (!value) return "-";
@@ -362,13 +406,9 @@
         method: "GET",
         responseType: "blob",
         query: {
-          status: filters.value.status !== "all" ? filters.value.status : undefined,
-          dispatchStatus:
-            filters.value.dispatchStatus !== "all" ? filters.value.dispatchStatus : undefined,
-          batchId: filters.value.batchId !== "all" ? filters.value.batchId : undefined,
-          search: filters.value.search || undefined,
-          dateStart: filters.value.dateRange.start || undefined,
-          dateEnd: filters.value.dateRange.end || undefined,
+          ...filtersToQuery(filters.value),
+          from: dateWindow.value.from?.toISOString(),
+          to: dateWindow.value.to?.toISOString(),
         },
       });
       const blob = new Blob([res], {
@@ -875,11 +915,16 @@
   <div>
     <main class="container mx-auto max-w-[1440px] px-4 py-8">
       <!-- Header Section -->
-      <div class="mb-8">
-        <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h1 class="text-foreground text-3xl font-bold">Form Submissions</h1>
-            <p class="text-muted-foreground mt-1">Manage and track all your form submissions</p>
+      <div class="mb-6">
+        <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+          <div class="min-w-0">
+            <p class="text-muted-foreground text-sm font-medium">Submissions</p>
+            <h1 class="text-foreground truncate text-2xl font-bold sm:text-3xl">
+              {{ form?.title }}
+            </h1>
+            <p class="text-muted-foreground mt-1 text-sm">
+              {{ submissions?.data?.length ?? 0 }} responses · {{ formFields.length }} fields
+            </p>
           </div>
 
           <div class="flex flex-wrap items-center gap-3">
@@ -935,7 +980,7 @@
             >
               <Loader v-if="loading.downloadExcel" />
               <FileSpreadsheet class="h-4 w-4" />
-              <span class="hidden sm:inline">Excel</span>
+              <span class="hidden sm:inline">Export {{ filteredSubmissions.length }}</span>
             </Button>
             <Button
               v-if="form?.calculateTat"
@@ -948,23 +993,9 @@
               <RotateCwIcon class="h-4 w-4" />
               <span class="hidden sm:inline">Manage TAT</span>
             </Button>
-            <Button size="sm" variant="outline" class="gap-2">
-              <CreditCard class="h-4 w-4" />
-              <span class="hidden sm:inline">Credit</span>
-            </Button>
           </div>
         </div>
       </div>
-
-      <!-- Form Title -->
-      <Card class="mb-6 p-6">
-        <h2 class="text-foreground text-2xl font-bold">
-          {{ form?.title }}
-        </h2>
-        <p class="text-muted-foreground mt-1">
-          {{ formFields.length }} fields • {{ stats.total }} submissions
-        </p>
-      </Card>
 
       <!-- Dashboard Stats (respect the active filters) -->
       <div class="mb-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
@@ -1025,7 +1056,9 @@
               >
                 {{ stats.failedPayment }}
               </p>
-              <p class="text-muted-foreground mt-1 text-xs">STK push cancelled or failed</p>
+              <p class="text-muted-foreground mt-1 text-xs">
+                {{ formatCurrency(stats.failedAmount) }} not collected
+              </p>
             </div>
             <div class="flex h-8 w-8 items-center justify-center rounded-full bg-red-100">
               <CreditCard class="h-4 w-4 text-red-600" />
@@ -1099,191 +1132,287 @@
             <TabsTrigger value="batches">Batches</TabsTrigger>
           </TabsList>
           <TabsContent value="active" class="mt-6">
-            <!-- Enhanced Filters Section -->
-            <Card class="mb-6 p-6">
-              <div class="space-y-6">
-                <!-- Filter Header -->
-                <div class="flex items-center justify-between">
-                  <div class="flex items-center gap-2">
-                    <Filter class="text-muted-foreground h-5 w-5" />
-                    <h3 class="text-lg font-semibold">Filters</h3>
-                  </div>
-                  <div class="flex items-center gap-2">
-                    <Button
-                      v-if="selectedSubmissions.size > 0"
-                      size="sm"
-                      variant="outline"
-                      class="gap-2 border-blue-200 text-blue-600"
-                      @click="openBatchDialog"
-                    >
-                      <Package class="h-4 w-4" />
-                      Create Batch ({{ selectedSubmissions.size }})
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      @click="filtersVisible = !filtersVisible"
-                      class="gap-2"
-                    >
-                      <ChevronUp v-if="filtersVisible" class="h-4 w-4" />
-                      <ChevronDown v-else class="h-4 w-4" />
-                      {{ filtersVisible ? "Hide" : "Show" }} Filters
-                    </Button>
-                    <Button variant="outline" size="sm" @click="clearFilters" class="gap-2">
-                      <X class="h-4 w-4" />
-                      Clear All
-                    </Button>
-                  </div>
-                </div>
-
-                <!-- Filter Controls -->
-                <div v-if="filtersVisible" class="space-y-6">
-                  <div class="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
-                    <!-- Search -->
-                    <div class="space-y-2">
-                      <Label class="text-sm font-medium">Search</Label>
-                      <div class="relative">
-                        <Search
-                          class="text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
-                        />
-                        <Input
-                          v-model="filters.search"
-                          placeholder="Search in all fields..."
-                          class="pl-10"
-                        />
-                      </div>
-                    </div>
-
-                    <!-- Status Filter -->
-                    <div class="space-y-2">
-                      <Label class="text-sm font-medium">Status</Label>
-                      <Select v-model="filters.status">
-                        <SelectTrigger>
-                          <SelectValue placeholder="All statuses" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="all">All Statuses</SelectItem>
-                          <SelectItem value="pending">Pending</SelectItem>
-                          <SelectItem value="completed">Completed</SelectItem>
-                          <SelectItem value="failed_payment">Payment Failed</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <!-- Dispatch Status Filter -->
-                    <div class="space-y-2">
-                      <Label class="text-sm font-medium">Dispatch Status</Label>
-                      <Select v-model="filters.dispatchStatus">
-                        <SelectTrigger>
-                          <SelectValue placeholder="All" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="all">All</SelectItem>
-                          <SelectItem value="none">Pending Dispatch</SelectItem>
-                          <SelectItem value="dispatched">Dispatched</SelectItem>
-                          <SelectItem value="delivered">Delivered</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <!-- Check-in Filter -->
-                    <div class="space-y-2">
-                      <Label class="text-sm font-medium">Check-in</Label>
-                      <Select v-model="filters.checkin">
-                        <SelectTrigger>
-                          <SelectValue placeholder="All" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="all">All</SelectItem>
-                          <SelectItem value="checked_in">Checked In</SelectItem>
-                          <SelectItem value="not_checked_in">Not Checked In</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <!-- Batch Filter -->
-                    <div class="space-y-2">
-                      <Label class="text-sm font-medium">Batch</Label>
-                      <Select v-model="filters.batchId">
-                        <SelectTrigger>
-                          <SelectValue placeholder="All" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="all">All Batches</SelectItem>
-                          <SelectItem value="unbatched">Unbatched</SelectItem>
-                          <SelectItem v-for="batch in batches" :key="batch.id" :value="batch.id">
-                            {{ batch.name }}
-                          </SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <!-- Date Range Start -->
-                    <div class="space-y-2">
-                      <Label class="text-sm font-medium">Start Date</Label>
-                      <div class="relative">
-                        <Calendar
-                          class="text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
-                        />
-                        <Input v-model="filters.dateRange.start" type="date" class="pl-10" />
-                      </div>
-                    </div>
-
-                    <!-- Date Range End -->
-                    <div class="space-y-2">
-                      <Label class="text-sm font-medium">End Date</Label>
-                      <div class="relative">
-                        <Calendar
-                          class="text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
-                        />
-                        <Input v-model="filters.dateRange.end" type="date" class="pl-10" />
-                      </div>
-                    </div>
-                  </div>
-
-                  <!-- Active Filters Display -->
-                  <div
-                    v-if="
-                      filters.search ||
-                      filters.status !== 'all' ||
-                      filters.dispatchStatus !== 'all' ||
-                      filters.batchId !== 'all' ||
-                      filters.dateRange.start ||
-                      filters.dateRange.end
+            <!-- Filters -->
+            <Card class="mb-4 gap-0 overflow-hidden p-0">
+              <!-- Payment tabs with live counts -->
+              <div
+                class="flex gap-1 overflow-x-auto border-b px-3 pt-3"
+                role="tablist"
+                aria-label="Filter by payment"
+              >
+                <button
+                  v-for="tab in paymentTabs"
+                  :key="tab.value"
+                  type="button"
+                  role="tab"
+                  :aria-selected="filters.payment === tab.value"
+                  class="-mb-px flex shrink-0 items-center gap-2 border-b-2 px-3 pb-2.5 text-sm font-medium whitespace-nowrap transition-colors"
+                  :class="
+                    filters.payment === tab.value
+                      ? 'border-primary text-foreground'
+                      : 'text-muted-foreground hover:text-foreground border-transparent'
+                  "
+                  @click="filters.payment = tab.value"
+                >
+                  <span v-if="tab.dot" class="h-2 w-2 rounded-full" :class="tab.dot" />
+                  {{ tab.label }}
+                  <span
+                    class="rounded-full px-1.5 py-0.5 text-[11px] tabular-nums"
+                    :class="
+                      filters.payment === tab.value
+                        ? 'bg-primary text-primary-foreground'
+                        : 'bg-muted text-muted-foreground'
                     "
-                    class="flex flex-wrap gap-2"
+                    >{{ tab.count }}</span
                   >
-                    <Badge v-if="filters.search" variant="secondary" class="gap-1">
-                      Search: {{ filters.search }}
-                      <X class="h-3 w-3 cursor-pointer" @click="filters.search = ''" />
-                    </Badge>
-                    <Badge v-if="filters.status !== 'all'" variant="secondary" class="gap-1">
-                      Status: {{ filters.status }}
-                      <X class="h-3 w-3 cursor-pointer" @click="filters.status = 'all'" />
-                    </Badge>
-                    <Badge
-                      v-if="filters.dispatchStatus !== 'all'"
-                      variant="secondary"
-                      class="gap-1"
+                </button>
+              </div>
+
+              <!-- Toolbar -->
+              <div class="flex flex-col gap-3 p-3 lg:flex-row lg:items-center">
+                <div class="relative flex-1">
+                  <Search
+                    class="text-muted-foreground absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2"
+                  />
+                  <Input
+                    v-model="searchInput"
+                    type="text"
+                    enterkeyhint="search"
+                    placeholder="Search name, email, phone, receipt or any answer…"
+                    class="h-10 pr-9 pl-9"
+                    aria-label="Search submissions"
+                  />
+                  <button
+                    v-if="searchInput"
+                    type="button"
+                    class="text-muted-foreground hover:text-foreground absolute top-1/2 right-2.5 -translate-y-1/2"
+                    aria-label="Clear search"
+                    @click="searchInput = ''"
+                  >
+                    <X class="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <!-- Date presets -->
+                  <div
+                    class="bg-muted inline-flex max-w-full overflow-x-auto rounded-lg p-1"
+                    role="group"
+                    aria-label="Date range"
+                  >
+                    <button
+                      v-for="p in datePresets"
+                      :key="p.value"
+                      type="button"
+                      class="rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors"
+                      :class="
+                        filters.datePreset === p.value
+                          ? 'bg-background text-foreground shadow-sm'
+                          : 'text-muted-foreground hover:text-foreground'
+                      "
+                      :aria-pressed="filters.datePreset === p.value"
+                      @click="filters.datePreset = p.value"
                     >
-                      Dispatch: {{ filters.dispatchStatus }}
-                      <X class="h-3 w-3 cursor-pointer" @click="filters.dispatchStatus = 'all'" />
-                    </Badge>
-                    <Badge v-if="filters.batchId !== 'all'" variant="secondary" class="gap-1">
-                      Batch:
-                      {{ batches.find((b) => b.id === filters.batchId)?.name || filters.batchId }}
-                      <X class="h-3 w-3 cursor-pointer" @click="filters.batchId = 'all'" />
-                    </Badge>
-                    <Badge v-if="filters.dateRange.start" variant="secondary" class="gap-1">
-                      From: {{ filters.dateRange.start }}
-                      <X class="h-3 w-3 cursor-pointer" @click="filters.dateRange.start = ''" />
-                    </Badge>
-                    <Badge v-if="filters.dateRange.end" variant="secondary" class="gap-1">
-                      To: {{ filters.dateRange.end }}
-                      <X class="h-3 w-3 cursor-pointer" @click="filters.dateRange.end = ''" />
-                    </Badge>
+                      {{ p.label }}
+                    </button>
+                  </div>
+
+                  <!-- Sort -->
+                  <Select v-model="filters.sort">
+                    <SelectTrigger class="h-9 w-[210px]" aria-label="Sort submissions">
+                      <ArrowUpDown class="text-muted-foreground mr-1 h-4 w-4" />
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem v-for="o in SORT_OPTIONS" :key="o.value" :value="o.value">
+                        {{ o.label }}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    class="h-9 gap-2"
+                    :aria-expanded="moreFiltersOpen"
+                    @click="moreFiltersOpen = !moreFiltersOpen"
+                  >
+                    <SlidersHorizontal class="h-4 w-4" />
+                    Filters
+                    <span
+                      v-if="filterCount"
+                      class="bg-primary text-primary-foreground rounded-full px-1.5 text-[11px]"
+                      >{{ filterCount }}</span
+                    >
+                  </Button>
+                </div>
+              </div>
+
+              <!-- Custom dates + which date to use -->
+              <div
+                v-if="filters.datePreset !== 'any'"
+                class="bg-muted/30 flex flex-wrap items-center gap-3 border-t px-3 py-2.5 text-sm"
+              >
+                <span class="text-muted-foreground">Filter by</span>
+                <div class="bg-background inline-flex rounded-md border p-0.5">
+                  <button
+                    v-for="opt in [
+                      { v: 'submittedAt', l: 'Submitted date' },
+                      { v: 'completedAt', l: 'Paid / completed date' },
+                    ]"
+                    :key="opt.v"
+                    type="button"
+                    class="rounded px-2 py-0.5 text-xs font-medium"
+                    :class="
+                      filters.dateField === opt.v
+                        ? 'bg-primary text-primary-foreground'
+                        : 'text-muted-foreground hover:text-foreground'
+                    "
+                    @click="filters.dateField = opt.v as any"
+                  >
+                    {{ opt.l }}
+                  </button>
+                </div>
+                <template v-if="filters.datePreset === 'custom'">
+                  <label class="flex items-center gap-2">
+                    <span class="text-muted-foreground text-xs">From</span>
+                    <Input
+                      v-model="filters.dateStart"
+                      type="date"
+                      class="h-8 w-[150px]"
+                      :max="filters.dateEnd || undefined"
+                    />
+                  </label>
+                  <label class="flex items-center gap-2">
+                    <span class="text-muted-foreground text-xs">To</span>
+                    <Input
+                      v-model="filters.dateEnd"
+                      type="date"
+                      class="h-8 w-[150px]"
+                      :min="filters.dateStart || undefined"
+                    />
+                  </label>
+                </template>
+              </div>
+
+              <!-- More filters -->
+              <div
+                v-if="moreFiltersOpen"
+                class="grid grid-cols-1 gap-4 border-t p-4 sm:grid-cols-2 lg:grid-cols-4"
+              >
+                <div v-if="hasStores" class="space-y-1.5">
+                  <Label class="text-xs">Dispatch</Label>
+                  <Select v-model="filters.dispatchStatus">
+                    <SelectTrigger class="h-9"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">Any</SelectItem>
+                      <SelectItem value="none">Not dispatched</SelectItem>
+                      <SelectItem value="dispatched">Dispatched</SelectItem>
+                      <SelectItem value="delivered">Delivered</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div v-if="hasStores" class="space-y-1.5">
+                  <Label class="text-xs">Batch</Label>
+                  <Select v-model="filters.batchId">
+                    <SelectTrigger class="h-9"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">Any batch</SelectItem>
+                      <SelectItem value="unbatched">Unbatched</SelectItem>
+                      <SelectItem v-for="batch in batches" :key="batch.id" :value="batch.id">
+                        {{ batch.name }}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div v-if="hasStores" class="space-y-1.5">
+                  <Label class="text-xs">Products</Label>
+                  <Select v-model="filters.hasStoreItems">
+                    <SelectTrigger class="h-9"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">Any</SelectItem>
+                      <SelectItem value="yes">With products</SelectItem>
+                      <SelectItem value="no">Without products</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div class="space-y-1.5">
+                  <Label class="text-xs">Check-in</Label>
+                  <Select v-model="filters.checkin">
+                    <SelectTrigger class="h-9"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">Any</SelectItem>
+                      <SelectItem value="checked_in">Checked in</SelectItem>
+                      <SelectItem value="not_checked_in">Not checked in</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div class="space-y-1.5">
+                  <Label class="text-xs">Amount due (KES)</Label>
+                  <div class="flex items-center gap-2">
+                    <Input
+                      v-model="filters.amountMin"
+                      type="number"
+                      inputmode="numeric"
+                      min="0"
+                      placeholder="Min"
+                      class="h-9"
+                      aria-label="Minimum amount"
+                    />
+                    <span class="text-muted-foreground">–</span>
+                    <Input
+                      v-model="filters.amountMax"
+                      type="number"
+                      inputmode="numeric"
+                      min="0"
+                      placeholder="Max"
+                      class="h-9"
+                      aria-label="Maximum amount"
+                    />
                   </div>
                 </div>
+              </div>
+
+              <!-- Active filter chips + result summary -->
+              <div
+                class="bg-muted/20 flex flex-wrap items-center gap-2 border-t px-3 py-2.5 text-sm"
+              >
+                <span class="text-muted-foreground" aria-live="polite">
+                  <span class="text-foreground font-semibold tabular-nums">{{
+                    filteredSubmissions.length
+                  }}</span>
+                  of {{ submissions?.data?.length ?? 0 }} ·
+                  {{ sortLabel.toLowerCase() }}
+                </span>
+                <button
+                  v-for="chip in activeChips"
+                  :key="chip.key"
+                  type="button"
+                  class="bg-background hover:border-destructive/50 hover:text-destructive group inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition-colors"
+                  :aria-label="`Remove filter ${chip.label}`"
+                  @click="chip.clear()"
+                >
+                  {{ chip.label }}
+                  <X class="h-3 w-3 opacity-60 group-hover:opacity-100" />
+                </button>
+                <button
+                  v-if="activeChips.length"
+                  type="button"
+                  class="text-primary text-xs font-medium hover:underline"
+                  @click="clearFilters"
+                >
+                  Clear all
+                </button>
+                <Button
+                  v-if="selectedSubmissions.size > 0"
+                  size="sm"
+                  variant="outline"
+                  class="ml-auto h-8 gap-2 border-blue-200 text-blue-600"
+                  @click="openBatchDialog"
+                >
+                  <Package class="h-4 w-4" />
+                  Create batch ({{ selectedSubmissions.size }})
+                </Button>
               </div>
             </Card>
 
@@ -1306,6 +1435,95 @@
                   Submissions will appear here once users submit the form
                 </p>
               </div>
+
+              <!-- Nothing matches the filters -->
+              <div
+                v-else-if="!filteredSubmissions.length"
+                class="flex flex-col items-center justify-center gap-2 py-14 text-center"
+              >
+                <Search class="text-muted-foreground h-10 w-10 opacity-50" />
+                <p class="text-lg font-medium">No submissions match</p>
+                <p class="text-muted-foreground max-w-sm text-sm">
+                  {{ submissions.data.length }} submissions are hidden by your filters.
+                </p>
+                <Button variant="outline" size="sm" class="mt-2" @click="clearFilters">
+                  Clear filters
+                </Button>
+              </div>
+
+              <!-- Mobile: card list -->
+              <ul v-else-if="isMobile" class="divide-y">
+                <li v-for="submission in paginatedSubmissions" :key="submission.id" class="p-4">
+                  <div class="flex items-start justify-between gap-3">
+                    <NuxtLink
+                      :to="`/forms/${form.id}/submissions/${submission.id}`"
+                      class="min-w-0 flex-1"
+                    >
+                      <p class="truncate font-medium">{{ submitterName(submission) || "Guest" }}</p>
+                      <p class="text-muted-foreground truncate text-xs">
+                        {{
+                          submission?.submitter?.email ||
+                          submission?.metadata?.tokenData?.phoneNumber ||
+                          "No account"
+                        }}
+                      </p>
+                    </NuxtLink>
+                    <div class="text-right">
+                      <p class="font-semibold tabular-nums">
+                        {{ formatCurrency(submission.totals?.amountPaid ?? 0) }}
+                      </p>
+                      <time
+                        :datetime="submission.submittedAt"
+                        class="text-muted-foreground text-xs"
+                        >{{ relativeTime(submission.submittedAt) }}</time
+                      >
+                    </div>
+                  </div>
+                  <div class="mt-3 flex flex-wrap items-center gap-2">
+                    <Badge variant="secondary" :class="getPaymentBadge(submission).class">
+                      {{ getPaymentBadge(submission).label }}
+                    </Badge>
+                    <Badge
+                      v-if="getCheckin(submission)?.checkedInAt"
+                      variant="outline"
+                      class="border-green-300 text-green-700"
+                    >
+                      <UserCheck class="mr-1 h-3 w-3" /> Checked in
+                    </Badge>
+                    <Badge v-if="submission.dispatch?.status" variant="outline" class="capitalize">
+                      {{ submission.dispatch.status }}
+                    </Badge>
+                    <div class="ml-auto flex gap-1">
+                      <Button
+                        v-if="
+                          submission.status === 'completed' && !getCheckin(submission)?.checkedInAt
+                        "
+                        size="sm"
+                        variant="outline"
+                        class="h-8 text-green-700"
+                        :disabled="loading.checkingIn === submission.id"
+                        @click="checkIn(submission)"
+                      >
+                        <UserCheck class="mr-1 h-3.5 w-3.5" /> Check in
+                      </Button>
+                      <Button
+                        v-if="submission.storeResponses?.length > 0 && !submission.dispatch"
+                        size="sm"
+                        variant="outline"
+                        class="h-8"
+                        @click="openDispatchDialog(submission)"
+                      >
+                        <Truck class="mr-1 h-3.5 w-3.5" /> Dispatch
+                      </Button>
+                      <Button size="sm" variant="ghost" class="h-8" as-child>
+                        <NuxtLink :to="`/forms/${form.id}/submissions/${submission.id}`">
+                          <Eye class="h-4 w-4" />
+                        </NuxtLink>
+                      </Button>
+                    </div>
+                  </div>
+                </li>
+              </ul>
 
               <div v-else class="relative">
                 <!-- Top scrollbar -->
@@ -1332,6 +1550,27 @@
                         <th class="min-w-[150px] px-4 py-3 text-left text-sm font-medium">
                           Submitter
                         </th>
+                        <th
+                          class="min-w-[130px] px-4 py-3 text-left text-sm font-medium"
+                          :aria-sort="
+                            filters.sort === 'newest'
+                              ? 'descending'
+                              : filters.sort === 'oldest'
+                                ? 'ascending'
+                                : 'none'
+                          "
+                        >
+                          <button
+                            type="button"
+                            class="hover:text-foreground inline-flex items-center gap-1"
+                            @click="toggleSort('submitted')"
+                          >
+                            Submitted
+                            <ArrowDown v-if="filters.sort === 'newest'" class="h-3.5 w-3.5" />
+                            <ArrowUp v-else-if="filters.sort === 'oldest'" class="h-3.5 w-3.5" />
+                            <ArrowUpDown v-else class="h-3.5 w-3.5 opacity-40" />
+                          </button>
+                        </th>
                         <th class="min-w-[80px] px-4 py-3 text-left text-sm font-medium">Status</th>
                         <th class="min-w-[130px] px-4 py-3 text-left text-sm font-medium">
                           Check-in
@@ -1345,8 +1584,29 @@
                         >
                           {{ field.label }}
                         </th>
-                        <th class="min-w-[100px] px-4 py-3 text-left text-sm font-medium">
-                          Amount
+                        <th
+                          class="min-w-[110px] px-4 py-3 text-left text-sm font-medium"
+                          :aria-sort="
+                            filters.sort === 'amount_desc'
+                              ? 'descending'
+                              : filters.sort === 'amount_asc'
+                                ? 'ascending'
+                                : 'none'
+                          "
+                        >
+                          <button
+                            type="button"
+                            class="hover:text-foreground inline-flex items-center gap-1"
+                            @click="toggleSort('amount')"
+                          >
+                            Amount
+                            <ArrowDown v-if="filters.sort === 'amount_desc'" class="h-3.5 w-3.5" />
+                            <ArrowUp
+                              v-else-if="filters.sort === 'amount_asc'"
+                              class="h-3.5 w-3.5"
+                            />
+                            <ArrowUpDown v-else class="h-3.5 w-3.5 opacity-40" />
+                          </button>
                         </th>
                         <th class="min-w-[120px] px-4 py-3 text-left text-sm font-medium">
                           Payment Ref
@@ -1361,11 +1621,8 @@
                           Disbursement
                         </th>
                         <th class="min-w-[100px] px-4 py-3 text-left text-sm font-medium">Batch</th>
-                        <th class="min-w-[140px] px-4 py-3 text-left text-sm font-medium">
-                          Submitted At
-                        </th>
                         <th
-                          class="bg-muted/30 sticky right-0 min-w-[100px] px-4 py-3 text-right text-sm font-medium shadow-[-4px_0_8px_-2px_rgba(0,0,0,0.1)]"
+                          class="bg-muted sticky right-0 min-w-[100px] px-4 py-3 text-right text-sm font-medium shadow-[-4px_0_8px_-2px_rgba(0,0,0,0.1)]"
                         >
                           Actions
                         </th>
@@ -1394,12 +1651,31 @@
                         <td class="px-4 py-4">
                           <div>
                             <p class="font-medium">
-                              {{ submission?.submitter?.name || "N/A" }}
+                              {{ submitterName(submission) || "Guest" }}
                             </p>
                             <p class="text-muted-foreground text-xs">
-                              {{ submission?.submitter?.email || "N/A" }}
+                              {{
+                                submission?.submitter?.email ||
+                                submission?.metadata?.tokenData?.phoneNumber ||
+                                "No account"
+                              }}
                             </p>
                           </div>
+                        </td>
+                        <td class="px-4 py-4">
+                          <time
+                            :datetime="submission.submittedAt"
+                            :title="fullDate(submission.submittedAt)"
+                            class="text-sm whitespace-nowrap"
+                            >{{ relativeTime(submission.submittedAt) }}</time
+                          >
+                          <p
+                            v-if="submission.completedAt"
+                            class="text-muted-foreground text-xs whitespace-nowrap"
+                            :title="fullDate(submission.completedAt)"
+                          >
+                            Paid {{ relativeTime(submission.completedAt) }}
+                          </p>
                         </td>
                         <td class="px-4 py-4">
                           <Badge variant="secondary" :class="getPaymentBadge(submission).class">
@@ -1543,11 +1819,6 @@
                             </Badge>
                           </template>
                           <span v-else class="text-muted-foreground">-</span>
-                        </td>
-                        <td class="px-4 py-4">
-                          <span class="text-muted-foreground text-sm">
-                            {{ formatDate(submission.submittedAt) }}
-                          </span>
                         </td>
                         <td
                           class="bg-background sticky right-0 px-4 py-4 text-right shadow-[-4px_0_8px_-2px_rgba(0,0,0,0.1)]"

@@ -402,7 +402,8 @@ export const summarizeSubmissions = (submissions: ReturnType<typeof withTotals>[
     if (s.status === "pending" || s.status === "processing") summary.pending++;
     if (t.paymentStatus === "failed") summary.failedPayment++;
     if (t.paymentStatus === "paid") summary.paid++;
-    if (["unpaid", "partial", "failed"].includes(t.paymentStatus)) {
+    // "Awaiting" is unpaid or part-paid; failed payments are counted separately.
+    if (t.paymentStatus === "unpaid" || t.paymentStatus === "partial") {
       summary.awaitingPayment++;
       summary.outstanding += t.balance;
     }
