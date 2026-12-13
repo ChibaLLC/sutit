@@ -1,34 +1,27 @@
 import { getFormById } from "~~/server/services/form.service";
 import { getFormGroups } from "~~/server/services/group.service";
-import { getFormSubmissions } from "~~/server/services/submissions.service";
+import {
+  getFilteredSubmissionIds,
+  MAX_EXPORT_ROWS,
+} from "~~/server/services/submissions-query.service";
+import { getSubmissionsWithRelations } from "~~/server/services/submissions.service";
 import { exportToExcel } from "~~/server/utils/excel";
 import { requireFormOwner } from "~~/server/utils/form-owner";
-import {
-  filterSubmissions,
-  filtersFromQuery,
-  sortSubmissions,
-} from "~~/shared/utils/submission-filters";
+import { readSubmissionQuery } from "~~/server/utils/submission-query-params";
 
 export default defineEventHandler(async (event) => {
   try {
     const { form: ownedForm } = await requireFormOwner(event, getRouterParam(event, "id"));
     const formId = ownedForm.id;
 
-    // Same filters and order as the submissions page (shared/utils/submission-filters).
-    // The browser sends the resolved date window as `from`/`to` so "today" means its local day.
-    const query = getQuery(event);
-    const filters = filtersFromQuery(query);
-    const asDate = (v: unknown) => {
-      const d = typeof v === "string" && v ? new Date(v) : null;
-      return d && !Number.isNaN(d.getTime()) ? d : undefined;
-    };
-    const submissions = sortSubmissions(
-      filterSubmissions(await getFormSubmissions(formId), filters, {
-        from: asDate(query.from),
-        to: asDate(query.to),
-      }),
-      filters.sort,
-    );
+    // Same filters and order as the submissions page. scope=page exports exactly the rows on
+    // the current page; scope=all exports every matching row (capped).
+    const { query, filters, window, page, pageSize } = readSubmissionQuery(event);
+    const ids =
+      query.scope === "page"
+        ? await getFilteredSubmissionIds(formId, filters, window, pageSize, (page - 1) * pageSize)
+        : await getFilteredSubmissionIds(formId, filters, window, MAX_EXPORT_ROWS);
+    const submissions = await getSubmissionsWithRelations(formId, ids);
 
     const groups = await getFormGroups(formId);
 
@@ -40,7 +33,13 @@ export default defineEventHandler(async (event) => {
       "Content-Type",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     );
-    setHeader(event, "Content-Disposition", `attachment; filename=${form.slug}.xlsx`);
+    const suffix = query.scope === "page" ? `-page-${page}` : "";
+    setHeader(
+      event,
+      "Content-Disposition",
+      `attachment; filename=${form.slug}-submissions${suffix}.xlsx`,
+    );
+    setHeader(event, "X-Total-Rows", String(submissions.length));
 
     return buffer;
   } catch (e: any) {

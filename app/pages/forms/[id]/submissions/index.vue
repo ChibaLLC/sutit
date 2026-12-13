@@ -40,13 +40,10 @@
     SORT_OPTIONS,
     activeFilterCount,
     defaultSubmissionFilters,
-    filterSubmissions,
     filtersFromQuery,
     filtersToQuery,
-    paymentState,
     resolveDateWindow,
     submitterName,
-    sortSubmissions,
     type DatePreset,
     type PaymentFilter,
     type SubmissionFilters,
@@ -85,6 +82,11 @@
       (k) => k in route.query,
     ),
   );
+  const PAGE_SIZES = [10, 25, 50, 100];
+  const currentPage = ref(Math.max(1, Number(route.query.page) || 1));
+  const itemsPerPage = ref(
+    PAGE_SIZES.includes(Number(route.query.pageSize)) ? Number(route.query.pageSize) : 25,
+  );
   const searchInput = ref(filters.value.search);
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   watch(searchInput, (v) => {
@@ -100,6 +102,18 @@
   });
   const acceptingResponses = ref(form.value.acceptResponses);
 
+  const dateWindow = computed(() => resolveDateWindow(filters.value));
+
+  /** Everything the server needs: filters, the resolved local date window and the page. */
+  const requestQuery = computed(() => ({
+    ...filtersToQuery(filters.value),
+    from: dateWindow.value.from?.toISOString(),
+    to: dateWindow.value.to?.toISOString(),
+    page: currentPage.value,
+    pageSize: itemsPerPage.value,
+  }));
+
+  // Filtering, sorting and pagination happen on the server; this refetches when they change.
   const {
     data: submissions,
     refresh,
@@ -109,6 +123,7 @@
     headers: {
       ...(await authHeaders()),
     },
+    query: requestQuery,
     server: false,
   });
 
@@ -118,23 +133,32 @@
   });
 
   const formFields = computed(() => {
-    if (!submissions.value?.data?.length) return [];
+    const fromForm = (form.value?.pages ?? [])
+      .flatMap((p: any) => p.fields ?? [])
+      .filter((f: any) => !f.deletedAt)
+      .map((f: any) => ({
+        id: f.id,
+        label: f.label,
+        name: f.name,
+        type: f.type,
+        orderIndex: f.orderIndex || 0,
+      }));
+    if (fromForm.length) return fromForm;
+    // Fallback: columns from the answers on this page.
     const fieldsMap = new Map();
-    submissions.value.data.forEach((submission) => {
-      if (submission.responses) {
-        submission.responses.forEach((response) => {
-          if (!fieldsMap.has(response.field.id)) {
-            fieldsMap.set(response.field.id, {
-              id: response.field.id,
-              label: response.field.label,
-              name: response.field.name,
-              type: response.field.type,
-              orderIndex: response.field.orderIndex || 0,
-            });
-          }
-        });
+    for (const submission of submissions.value?.data ?? []) {
+      for (const response of submission.responses ?? []) {
+        if (!fieldsMap.has(response.field.id)) {
+          fieldsMap.set(response.field.id, {
+            id: response.field.id,
+            label: response.field.label,
+            name: response.field.name,
+            type: response.field.type,
+            orderIndex: response.field.orderIndex || 0,
+          });
+        }
       }
-    });
+    }
     return Array.from(fieldsMap.values()).sort((a, b) => a.orderIndex - b.orderIndex);
   });
 
@@ -144,27 +168,24 @@
     return response?.value || "";
   };
 
-  const dateWindow = computed(() => resolveDateWindow(filters.value));
-
-  /** Rows matching every filter except the payment tab, so the tabs can show live counts. */
-  const baseFiltered = computed(() =>
-    filterSubmissions(submissions.value?.data ?? [], filters.value, dateWindow.value, false),
+  /** Rows on the current page, already filtered and sorted by the server. */
+  const paginatedSubmissions = computed(() => submissions.value?.data ?? []);
+  const meta = computed(
+    () =>
+      submissions.value?.meta ?? {
+        page: currentPage.value,
+        pageSize: itemsPerPage.value,
+        total: 0,
+        totalPages: 1,
+        allTotal: 0,
+      },
   );
-
-  const filteredSubmissions = computed(() => {
-    const rows =
-      filters.value.payment === "all"
-        ? baseFiltered.value
-        : baseFiltered.value.filter((s) => paymentState(s) === filters.value.payment);
-    return sortSubmissions(rows, filters.value.sort);
-  });
+  const totalPages = computed(() => meta.value.totalPages);
+  const matchingTotal = computed(() => meta.value.total);
+  const allTotal = computed(() => meta.value.allTotal);
 
   const paymentTabs = computed(() => {
-    const counts: Record<string, number> = { all: baseFiltered.value.length };
-    for (const s of baseFiltered.value) {
-      const k = paymentState(s);
-      counts[k] = (counts[k] ?? 0) + 1;
-    }
+    const counts: Record<string, number> = submissions.value?.counts ?? { all: 0 };
     const tabs: { value: PaymentFilter; label: string; dot: string }[] = [
       { value: "all", label: "All", dot: "" },
       { value: "paid", label: "Paid", dot: "bg-emerald-500" },
@@ -281,52 +302,28 @@
         })
       : "";
 
-  // Money figures come from `totals`, computed server-side from completed M-Pesa payments.
-  // `pricePaid` is the amount charged (set before payment), so it is never summed as revenue.
-  const stats = computed(() => {
-    const data = filteredSubmissions.value;
-    const out = {
-      total: data.length,
-      completed: 0,
-      pending: 0,
-      failedPayment: 0,
-      awaitingPayment: 0,
-      outstanding: 0,
-      failedAmount: 0,
-      revenue: 0,
-      formFeeRevenue: 0,
-      productRevenue: 0,
-      withProducts: 0,
-      pendingDispatch: 0,
-      dispatched: 0,
-      delivered: 0,
-      checkedIn: 0,
-    };
-    for (const s of data) {
-      const t = s.totals ?? {};
-      if (s.status === "completed") out.completed++;
-      if (s.status === "pending" || s.status === "processing") out.pending++;
-      if (t.paymentStatus === "failed") out.failedPayment++;
-      if (t.paymentStatus === "unpaid" || t.paymentStatus === "partial") {
-        out.awaitingPayment++;
-        out.outstanding += t.balance ?? 0;
-      }
-      if (t.paymentStatus === "failed") out.failedAmount += t.balance ?? 0;
-      const paid = t.amountPaid ?? 0;
-      out.revenue += paid;
-      const toProducts = Math.min(paid, t.productsTotal ?? 0);
-      out.productRevenue += toProducts;
-      out.formFeeRevenue += paid - toProducts;
-      if (s.storeResponses?.length) {
-        out.withProducts++;
-        if (!s.dispatch) out.pendingDispatch++;
-      }
-      if (s.dispatch?.status === "dispatched") out.dispatched++;
-      if (s.dispatch?.status === "delivered") out.delivered++;
-      if (s.metadata?.checkin?.checkedInAt) out.checkedIn++;
-    }
-    return out;
-  });
+  // Stat cards describe every row matching the filters (all pages), computed in SQL from
+  // completed M-Pesa payments. `pricePaid` is the amount charged, never summed as revenue.
+  const stats = computed(
+    () =>
+      submissions.value?.summary ?? {
+        total: 0,
+        completed: 0,
+        pending: 0,
+        failedPayment: 0,
+        failedAmount: 0,
+        awaitingPayment: 0,
+        outstanding: 0,
+        revenue: 0,
+        formFeeRevenue: 0,
+        productRevenue: 0,
+        withProducts: 0,
+        pendingDispatch: 0,
+        dispatched: 0,
+        delivered: 0,
+        checkedIn: 0,
+      },
+  );
 
   const completionRate = computed(() =>
     stats.value.total ? Math.round((stats.value.completed / stats.value.total) * 100) : 0,
@@ -352,20 +349,28 @@
       class: "",
     };
 
-  const currentPage = ref(1);
   // Phones get a card list; the wide table needs room.
   const isMobile = useMediaQuery("(max-width: 767px)");
-  const itemsPerPage = ref(10);
 
-  const paginatedSubmissions = computed(() => {
-    const start = (currentPage.value - 1) * itemsPerPage.value;
-    const end = start + itemsPerPage.value;
-    return filteredSubmissions.value.slice(start, end);
+  /** Page numbers to show, with "…" gaps: 1 … 4 5 [6] 7 8 … 20 */
+  const pageItems = computed(() => {
+    const total = totalPages.value;
+    const cur = currentPage.value;
+    const pages = new Set([1, total, cur - 1, cur, cur + 1].filter((p) => p >= 1 && p <= total));
+    if (cur <= 3) [2, 3, 4].forEach((p) => p <= total && pages.add(p));
+    if (cur >= total - 2) [total - 3, total - 2, total - 1].forEach((p) => p >= 1 && pages.add(p));
+    const sorted = [...pages].sort((a, b) => a - b);
+    const out: (number | "gap")[] = [];
+    sorted.forEach((p, i) => {
+      if (i && p - sorted[i - 1] > 1) out.push("gap");
+      out.push(p);
+    });
+    return out;
   });
 
-  const totalPages = computed(() =>
-    Math.ceil(filteredSubmissions.value.length / itemsPerPage.value),
-  );
+  const goToPage = (p: number) => {
+    currentPage.value = Math.min(Math.max(1, p), totalPages.value);
+  };
 
   const formatCurrency = (amount: number) => {
     return `KES ${Math.round(amount || 0).toLocaleString()}`;
@@ -377,15 +382,29 @@
     searchInput.value = "";
   };
 
-  // Mirror filters into the URL and go back to page 1 whenever they change.
+  // Changing a filter, the sort or the page size starts again at page 1.
+  watch(filters, () => (currentPage.value = 1), { deep: true });
+  watch(itemsPerPage, () => (currentPage.value = 1));
+
+  // Mirror the whole view into the URL so refresh and shared links show the same page.
   watch(
-    filters,
-    (f) => {
-      currentPage.value = 1;
-      router.replace({ query: filtersToQuery(f) });
+    [filters, currentPage, itemsPerPage],
+    () => {
+      router.replace({
+        query: {
+          ...filtersToQuery(filters.value),
+          ...(currentPage.value > 1 ? { page: String(currentPage.value) } : {}),
+          ...(itemsPerPage.value !== 25 ? { pageSize: String(itemsPerPage.value) } : {}),
+        },
+      });
     },
     { deep: true },
   );
+
+  // If rows were removed and the current page no longer exists, step back.
+  watch(totalPages, (t) => {
+    if (currentPage.value > t) currentPage.value = t;
+  });
 
   const formatFieldValue = (value, fieldType) => {
     if (!value) return "-";
@@ -399,30 +418,32 @@
     }
   };
 
-  const downloadExcel = async () => {
+  const downloadExcel = async (scope: "page" | "all") => {
     loading.value.downloadExcel = true;
     try {
-      const res = await $fetch(`/api/forms/${route.params.id}/submissions/excel`, {
+      const res = await $fetch.raw(`/api/forms/${route.params.id}/submissions/excel`, {
         method: "GET",
         responseType: "blob",
-        query: {
-          ...filtersToQuery(filters.value),
-          from: dateWindow.value.from?.toISOString(),
-          to: dateWindow.value.to?.toISOString(),
-        },
+        query: { ...requestQuery.value, scope },
       });
-      const blob = new Blob([res], {
+      const blob = new Blob([res._data as Blob], {
         type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       });
+      const disposition = res.headers.get("content-disposition") ?? "";
+      const name = /filename=([^;]+)/.exec(disposition)?.[1]?.trim() ?? "submissions.xlsx";
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "Submissions.xlsx";
+      a.download = name;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
+      toast.success(
+        `Exported ${res.headers.get("x-total-rows") ?? ""} submissions`.replace("  ", " "),
+      );
     } catch (e: any) {
+      toast.error("Export failed. Please try again.");
     } finally {
       loading.value.downloadExcel = false;
     }
@@ -579,6 +600,7 @@
   const onScanCheckedIn = (res: any) => {
     const submission = submissions.value?.data?.find((s) => s.id === res.submissionId);
     if (submission && res.checkin) updateLocalCheckin(submission, res.checkin);
+    else refresh(); // checked-in person is on another page: refresh counts
   };
 
   // SMS participants their personal link (QR pass / submit distance)
@@ -588,13 +610,8 @@
 
   const smsRecipientCount = computed(() => {
     const { kind, resend } = smsForm.value;
-    const sentKey = kind === "pass" ? "passSmsSentAt" : "distanceSmsSentAt";
-    return (submissions.value?.data || []).filter((s) => {
-      if (s.status !== "completed") return false;
-      if (kind === "distance" && !s.metadata?.checkin?.checkedInAt) return false;
-      if (!resend && s.metadata?.checkin?.[sentKey]) return false;
-      return true;
-    }).length;
+    const audience = submissions.value?.smsAudience?.[kind];
+    return audience ? (resend ? audience.all : audience.unsent) : 0;
   });
 
   const openSmsDialog = (kind: "pass" | "distance") => {
@@ -923,7 +940,7 @@
               {{ form?.title }}
             </h1>
             <p class="text-muted-foreground mt-1 text-sm">
-              {{ submissions?.data?.length ?? 0 }} responses · {{ formFields.length }} fields
+              {{ allTotal.toLocaleString() }} responses · {{ formFields.length }} fields
             </p>
           </div>
 
@@ -971,17 +988,41 @@
             </Button>
 
             <!-- Export buttons -->
-            <Button
-              @click.prevent="downloadExcel()"
-              size="sm"
-              variant="outline"
-              class="gap-2"
-              :disabled="loading.downloadExcel"
-            >
-              <Loader v-if="loading.downloadExcel" />
-              <FileSpreadsheet class="h-4 w-4" />
-              <span class="hidden sm:inline">Export {{ filteredSubmissions.length }}</span>
-            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger as-child>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  class="gap-2"
+                  :disabled="loading.downloadExcel || !matchingTotal"
+                >
+                  <Loader v-if="loading.downloadExcel" class="h-4 w-4 animate-spin" />
+                  <FileSpreadsheet v-else class="h-4 w-4" />
+                  <span class="hidden sm:inline">Export</span>
+                  <ChevronDown class="h-3 w-3" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" class="w-64">
+                <DropdownMenuItem @click="downloadExcel('page')">
+                  <div>
+                    <p class="font-medium">This page</p>
+                    <p class="text-muted-foreground text-xs">
+                      Page {{ meta.page }} · {{ paginatedSubmissions.length }} rows, as shown
+                    </p>
+                  </div>
+                </DropdownMenuItem>
+                <DropdownMenuItem @click="downloadExcel('all')">
+                  <div>
+                    <p class="font-medium">All matching</p>
+                    <p class="text-muted-foreground text-xs">
+                      {{ matchingTotal.toLocaleString() }} rows across {{ totalPages }} page{{
+                        totalPages === 1 ? "" : "s"
+                      }}, same filters & order
+                    </p>
+                  </div>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
             <Button
               v-if="form?.calculateTat"
               :to="`/forms/${route.params.id}/submissions/tat`"
@@ -1379,9 +1420,9 @@
               >
                 <span class="text-muted-foreground" aria-live="polite">
                   <span class="text-foreground font-semibold tabular-nums">{{
-                    filteredSubmissions.length
+                    matchingTotal.toLocaleString()
                   }}</span>
-                  of {{ submissions?.data?.length ?? 0 }} ·
+                  of {{ allTotal.toLocaleString() }} ·
                   {{ sortLabel.toLowerCase() }}
                 </span>
                 <button
@@ -1417,18 +1458,23 @@
             </Card>
 
             <!-- Enhanced Table Section with Dynamic Columns -->
-            <Card class="overflow-hidden">
-              <!-- Loading State -->
-              <div v-if="loading.submissions" class="flex items-center justify-center py-12">
+            <Card
+              class="relative overflow-hidden transition-opacity"
+              :class="pending && submissions ? 'pointer-events-none opacity-60' : ''"
+              :aria-busy="pending"
+            >
+              <div
+                v-if="pending && submissions"
+                class="bg-primary/70 absolute inset-x-0 top-0 z-20 h-0.5 animate-pulse"
+              />
+              <!-- First load only; later loads keep the rows visible (see overlay below) -->
+              <div v-if="!submissions && pending" class="flex items-center justify-center py-12">
                 <Loader class="text-muted-foreground h-8 w-8 animate-spin" />
                 <span class="text-muted-foreground ml-2">Loading submissions...</span>
               </div>
 
               <!-- Empty State -->
-              <div
-                v-else-if="!submissions?.data?.length"
-                class="flex flex-col items-center justify-center py-12"
-              >
+              <div v-else-if="!allTotal" class="flex flex-col items-center justify-center py-12">
                 <Info class="text-muted-foreground mb-4 h-12 w-12" />
                 <p class="text-foreground text-lg font-medium">No submissions found</p>
                 <p class="text-muted-foreground text-sm">
@@ -1438,13 +1484,13 @@
 
               <!-- Nothing matches the filters -->
               <div
-                v-else-if="!filteredSubmissions.length"
+                v-else-if="!matchingTotal"
                 class="flex flex-col items-center justify-center gap-2 py-14 text-center"
               >
                 <Search class="text-muted-foreground h-10 w-10 opacity-50" />
                 <p class="text-lg font-medium">No submissions match</p>
                 <p class="text-muted-foreground max-w-sm text-sm">
-                  {{ submissions.data.length }} submissions are hidden by your filters.
+                  {{ allTotal.toLocaleString() }} submissions are hidden by your filters.
                 </p>
                 <Button variant="outline" size="sm" class="mt-2" @click="clearFilters">
                   Clear filters
@@ -1939,67 +1985,71 @@
                 </div>
               </div>
 
-              <!-- Enhanced Pagination -->
-              <div
-                class="flex flex-col items-center justify-between gap-4 border-t px-4 py-4 sm:flex-row"
+              <!-- Pagination -->
+              <nav
+                v-if="matchingTotal"
+                class="flex flex-col items-center justify-between gap-3 border-t px-4 py-3 sm:flex-row"
+                aria-label="Pagination"
               >
-                <div class="flex items-center gap-4">
-                  <p class="text-muted-foreground text-sm">
-                    Showing
-                    {{ Math.min((currentPage - 1) * itemsPerPage + 1, stats.total) }}
-                    to
-                    {{ Math.min(currentPage * itemsPerPage, stats.total) }}
-                    of {{ stats.total }} results
-                  </p>
+                <div class="text-muted-foreground flex items-center gap-3 text-sm">
+                  <span>
+                    <span class="text-foreground font-medium tabular-nums"
+                      >{{ ((meta.page - 1) * meta.pageSize + 1).toLocaleString() }}–{{
+                        Math.min(meta.page * meta.pageSize, matchingTotal).toLocaleString()
+                      }}</span
+                    >
+                    of {{ matchingTotal.toLocaleString() }}
+                  </span>
                   <Select v-model="itemsPerPage">
-                    <SelectTrigger class="w-20">
+                    <SelectTrigger class="h-8 w-[110px]" aria-label="Rows per page">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem :value="5">5</SelectItem>
-                      <SelectItem :value="10">10</SelectItem>
-                      <SelectItem :value="25">25</SelectItem>
-                      <SelectItem :value="50">50</SelectItem>
+                      <SelectItem v-for="n in PAGE_SIZES" :key="n" :value="n"
+                        >{{ n }} / page</SelectItem
+                      >
                     </SelectContent>
                   </Select>
                 </div>
 
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-1">
                   <Button
                     variant="outline"
                     size="sm"
-                    :disabled="currentPage === 1"
-                    @click="currentPage--"
+                    class="h-8"
+                    :disabled="currentPage <= 1"
+                    aria-label="Previous page"
+                    @click="goToPage(currentPage - 1)"
                   >
                     <ChevronLeft class="h-4 w-4" />
                     <span class="ml-1 hidden sm:inline">Previous</span>
                   </Button>
-
-                  <div class="flex items-center gap-1">
+                  <template v-for="(item, i) in pageItems" :key="i">
+                    <span v-if="item === 'gap'" class="text-muted-foreground px-1.5">…</span>
                     <Button
-                      v-for="page in Math.min(totalPages, 5)"
-                      :key="page"
-                      :variant="currentPage === page ? 'default' : 'outline'"
+                      v-else
+                      :variant="currentPage === item ? 'default' : 'ghost'"
                       size="sm"
-                      class="h-8 w-8 p-0"
-                      @click="currentPage = page"
+                      class="h-8 min-w-8 px-2 tabular-nums"
+                      :aria-current="currentPage === item ? 'page' : undefined"
+                      @click="goToPage(item)"
                     >
-                      {{ page }}
+                      {{ item }}
                     </Button>
-                    <span v-if="totalPages > 5" class="text-muted-foreground px-2">...</span>
-                  </div>
-
+                  </template>
                   <Button
                     variant="outline"
                     size="sm"
-                    :disabled="currentPage === totalPages"
-                    @click="currentPage++"
+                    class="h-8"
+                    :disabled="currentPage >= totalPages"
+                    aria-label="Next page"
+                    @click="goToPage(currentPage + 1)"
                   >
                     <span class="mr-1 hidden sm:inline">Next</span>
                     <ChevronRight class="h-4 w-4" />
                   </Button>
                 </div>
-              </div>
+              </nav>
             </Card>
           </TabsContent>
 

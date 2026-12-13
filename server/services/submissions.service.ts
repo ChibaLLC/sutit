@@ -338,91 +338,54 @@ export const submitForm = async (
     };
   });
 };
-export const getFormSubmissions = async (formId: string) => {
-  let submissions = await db.query.formSubmissions.findMany({
-    where: and(eq(formSubmissions.formId, formId), isNull(formSubmissions.deletedAt)),
+const submissionRelations = {
+  form: true,
+  responses: { with: { field: true } },
+  storeResponses: { with: { item: true } },
+  payments: {
     with: {
-      form: true,
-      responses: {
+      payment: {
         with: {
-          field: true,
-        },
-      },
-      storeResponses: {
-        with: {
-          item: true,
-        },
-      },
-      payments: {
-        with: {
-          payment: {
-            with: {
-              disbursements: {
-                orderBy: (d, { desc }) => [desc(d.createdAt)],
-              },
-            },
+          disbursements: {
+            orderBy: (d: any, { desc }: any) => [desc(d.createdAt)],
           },
         },
       },
-      submitter: true,
-      dispatch: true,
-      groupMembers: {
-        with: {
-          group: true,
-        },
-      },
     },
+  },
+  submitter: true,
+  dispatch: true,
+  groupMembers: { with: { group: true } },
+} as const;
+
+export const getFormSubmissions = async (formId: string) => {
+  const submissions = await db.query.formSubmissions.findMany({
+    where: and(eq(formSubmissions.formId, formId), isNull(formSubmissions.deletedAt)),
+    with: submissionRelations,
     orderBy: (s, { desc }) => [desc(s.submittedAt)],
   });
   return submissions.map(withTotals);
 };
 
-/** Headline numbers for a form's submissions, computed from real payments. */
-export const summarizeSubmissions = (submissions: ReturnType<typeof withTotals>[]) => {
-  const summary = {
-    total: submissions.length,
-    completed: 0,
-    pending: 0,
-    failedPayment: 0,
-    paid: 0,
-    awaitingPayment: 0,
-    revenue: 0,
-    formFeeRevenue: 0,
-    productRevenue: 0,
-    outstanding: 0,
-    withProducts: 0,
-    pendingDispatch: 0,
-    dispatched: 0,
-    delivered: 0,
-    checkedIn: 0,
-  };
-  for (const s of submissions) {
-    const t = s.totals;
-    if (s.status === "completed") summary.completed++;
-    if (s.status === "pending" || s.status === "processing") summary.pending++;
-    if (t.paymentStatus === "failed") summary.failedPayment++;
-    if (t.paymentStatus === "paid") summary.paid++;
-    // "Awaiting" is unpaid or part-paid; failed payments are counted separately.
-    if (t.paymentStatus === "unpaid" || t.paymentStatus === "partial") {
-      summary.awaitingPayment++;
-      summary.outstanding += t.balance;
-    }
-    summary.revenue += t.amountPaid;
-    if (t.amountPaid > 0) {
-      // Attribute received money to products first, the rest to the form fee.
-      const toProducts = Math.min(t.amountPaid, t.productsTotal);
-      summary.productRevenue += toProducts;
-      summary.formFeeRevenue += t.amountPaid - toProducts;
-    }
-    if (s.storeResponses?.length) {
-      summary.withProducts++;
-      if (!s.dispatch) summary.pendingDispatch++;
-    }
-    if (s.dispatch?.status === "dispatched") summary.dispatched++;
-    if (s.dispatch?.status === "delivered") summary.delivered++;
-    if (s.metadata?.checkin?.checkedInAt) summary.checkedIn++;
+/**
+ * Full rows (answers, products, payments, dispatch...) for the given ids, returned in the
+ * same order as `ids`. Loads in chunks so "export all" never builds a huge IN list.
+ */
+export const getSubmissionsWithRelations = async (formId: string, ids: string[]) => {
+  const byId = new Map<string, any>();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const rows = await db.query.formSubmissions.findMany({
+      where: and(
+        eq(formSubmissions.formId, formId),
+        isNull(formSubmissions.deletedAt),
+        inArray(formSubmissions.id, chunk),
+      ),
+      with: submissionRelations,
+    });
+    for (const row of rows) byId.set(row.id, withTotals(row));
   }
-  return summary;
+  return ids.map((id) => byId.get(id)).filter(Boolean);
 };
 
 export const getSubmissionById = async (submissionId: string) => {

@@ -1,6 +1,7 @@
 /**
- * Filtering and sorting for a form's submissions. Shared by the submissions page and the
- * Excel export so an export always contains exactly the rows on screen, in the same order.
+ * The submissions view state (filters, sort) shared by the page and the server.
+ * The server applies it in SQL (server/services/submissions-query.service.ts); the page keeps
+ * it in the URL. The browser resolves date presets to a window so "today" is the user's day.
  */
 
 export type PaymentFilter = "all" | "paid" | "awaiting" | "failed" | "free" | "group";
@@ -58,14 +59,6 @@ export const SORT_OPTIONS: { value: SubmissionSort; label: string }[] = [
   { value: "name_asc", label: "Name: A to Z" },
 ];
 
-/** Payment state of a row; `totals` comes from computeSubmissionTotals on the server. */
-export const paymentState = (s: any): Exclude<PaymentFilter, "all"> => {
-  const status = s?.totals?.paymentStatus;
-  if (status === "paid" || status === "free" || status === "failed" || status === "group")
-    return status;
-  return "awaiting"; // unpaid or partially paid
-};
-
 export const submitterName = (s: any): string => {
   if (s?.submitter?.name) return s.submitter.name;
   const nameField = s?.responses?.find(
@@ -97,89 +90,6 @@ export const resolveDateWindow = (
       return {};
   }
 };
-
-const dateOf = (s: any, field: DateField) => {
-  const v = field === "completedAt" ? s?.completedAt : s?.submittedAt;
-  return v ? new Date(v).getTime() : null;
-};
-
-const amountOf = (s: any) => Number(s?.totals?.total ?? s?.pricePaid ?? 0) || 0;
-
-const matchesSearch = (s: any, term: string) => {
-  const haystack = [
-    s.id,
-    s.submitter?.name,
-    s.submitter?.email,
-    s.metadata?.tokenData?.phoneNumber,
-    ...(s.responses ?? []).map((r: any) => r.value),
-    ...(s.payments ?? []).map((p: any) => p.payment?.receiptNumber),
-    ...(s.storeResponses ?? []).map((r: any) => r.item?.name),
-  ];
-  return haystack.some((v) => v != null && String(v).toLowerCase().includes(term));
-};
-
-/**
- * Applies every filter except `payment` (so payment tabs can show live counts),
- * unless `includePayment` is true.
- */
-export function filterSubmissions<T = any>(
-  rows: T[],
-  f: SubmissionFilters,
-  window: { from?: Date; to?: Date } = resolveDateWindow(f),
-  includePayment = true,
-): T[] {
-  const term = f.search.trim().toLowerCase();
-  const min = f.amountMin === "" ? null : Number(f.amountMin);
-  const max = f.amountMax === "" ? null : Number(f.amountMax);
-  const from = window.from?.getTime();
-  const to = window.to?.getTime();
-
-  return rows.filter((s: any) => {
-    if (includePayment && f.payment !== "all" && paymentState(s) !== f.payment) return false;
-    if (term && !matchesSearch(s, term)) return false;
-    if (f.dispatchStatus !== "all" && (s.dispatch?.status ?? "none") !== f.dispatchStatus)
-      return false;
-    if (f.checkin !== "all") {
-      const checkedIn = !!s.metadata?.checkin?.checkedInAt;
-      if (checkedIn !== (f.checkin === "checked_in")) return false;
-    }
-    if (f.batchId !== "all") {
-      if (f.batchId === "unbatched" ? !!s.dispatch?.batchId : s.dispatch?.batchId !== f.batchId)
-        return false;
-    }
-    if (f.hasStoreItems !== "all" && s.storeResponses?.length > 0 !== (f.hasStoreItems === "yes"))
-      return false;
-    if (from != null || to != null) {
-      const d = dateOf(s, f.dateField);
-      if (d == null) return false;
-      if (from != null && d < from) return false;
-      if (to != null && d > to) return false;
-    }
-    if (min != null && !Number.isNaN(min) && amountOf(s) < min) return false;
-    if (max != null && !Number.isNaN(max) && amountOf(s) > max) return false;
-    return true;
-  });
-}
-
-export function sortSubmissions<T = any>(rows: T[], sort: SubmissionSort): T[] {
-  const time = (v: any) => (v ? new Date(v).getTime() : -Infinity);
-  const out = [...rows];
-  const by: Record<SubmissionSort, (a: any, b: any) => number> = {
-    newest: (a, b) => time(b.submittedAt) - time(a.submittedAt),
-    oldest: (a, b) => time(a.submittedAt) - time(b.submittedAt),
-    // Unpaid/incomplete rows go last, then newest submitted among them.
-    paid_recent: (a, b) =>
-      time(b.completedAt) - time(a.completedAt) || time(b.submittedAt) - time(a.submittedAt),
-    updated: (a, b) => time(b.updatedAt) - time(a.updatedAt),
-    amount_desc: (a, b) => amountOf(b) - amountOf(a) || time(b.submittedAt) - time(a.submittedAt),
-    amount_asc: (a, b) => amountOf(a) - amountOf(b) || time(b.submittedAt) - time(a.submittedAt),
-    name_asc: (a, b) =>
-      (submitterName(a) || "￿").localeCompare(submitterName(b) || "￿", undefined, {
-        sensitivity: "base",
-      }),
-  };
-  return out.sort(by[sort] ?? by.newest);
-}
 
 /** Which filters differ from the defaults (sort is not a filter). */
 export const activeFilterCount = (f: SubmissionFilters) => {
