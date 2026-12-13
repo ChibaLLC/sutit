@@ -89,6 +89,8 @@
     start();
     if (!form.value?.acceptResponses) {
       toast.error("This form does not accept responses");
+      loading.value = false;
+      finish();
       return;
     }
     try {
@@ -112,6 +114,8 @@
         },
       });
       if (submitData) {
+        // The submission now exists server-side, so the local draft is no longer needed.
+        if (form.value?.id) clearFormDraft(form.value.id);
         toast.success(message);
         if (!submitData.payment) {
           await navigateTo(
@@ -419,7 +423,7 @@
           </div>
         </div>
 
-        <BuilderRendererFormRenderer :form="form" @submit="submit" :loading />
+        <BuilderRendererFormRenderer :form="form" @submit="submit" :loading save-draft />
       </div>
     </div>
   </div>

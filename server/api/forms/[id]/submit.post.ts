@@ -2,6 +2,7 @@ import { auth } from "~~/server/lib/auth";
 import { getFormById } from "~~/server/services/form.service";
 import { retryFormPayment } from "~~/server/services/payment.service";
 import { submitForm, checkExistingSubmission } from "~~/server/services/submissions.service";
+import { validateFormAnswers } from "~~/shared/utils/form-validation";
 
 export default defineEventHandler(async (event) => {
   const formId = getRouterParam(event, "id");
@@ -65,6 +66,19 @@ export default defineEventHandler(async (event) => {
   }
 
   const body = await readBody(event);
+
+  // The browser checks this too, but the API must not trust it.
+  const fieldErrors = validateFormAnswers(form.pages as any, body?.formData ?? {});
+  if (fieldErrors.length) {
+    throw createError({
+      statusCode: 400,
+      message:
+        fieldErrors.length === 1
+          ? `${fieldErrors[0]!.label}: ${fieldErrors[0]!.message}`
+          : `Please complete all required fields (${fieldErrors.length} missing or invalid)`,
+      data: { fieldErrors },
+    });
+  }
 
   if (
     form.requireMerch &&

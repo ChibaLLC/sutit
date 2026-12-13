@@ -13,6 +13,10 @@
   }>();
 
   const qty = (productId: string) => props.selected[productId]?.quantity ?? 0;
+  const atStockLimit = (product: { id: string; quantity: number; infinite: boolean }) =>
+    !product.infinite && qty(product.id) >= Number(product.quantity);
+  const soldOut = (product: { quantity: number; infinite: boolean }) =>
+    !product.infinite && Number(product.quantity) <= 0;
 
   const changeQty = (productId: string, storeId: string, delta: number) => {
     const next = { ...props.selected };
@@ -43,7 +47,7 @@
 </script>
 
 <template>
-  <div class="space-y-4">
+  <div class="space-y-4" :class="totalItems > 0 ? 'pb-24' : ''">
     <div v-for="store in stores" :key="store.id" class="space-y-4">
       <div class="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4">
         <Card
@@ -78,6 +82,13 @@
             <p v-if="product.description" class="text-muted-foreground line-clamp-1 text-xs">
               {{ product.description }}
             </p>
+            <p v-if="soldOut(product)" class="text-destructive text-xs font-medium">Sold out</p>
+            <p
+              v-else-if="!product.infinite && Number(product.quantity) <= 5"
+              class="text-xs font-medium text-amber-600"
+            >
+              Only {{ product.quantity }} left
+            </p>
             <div class="flex items-center justify-between gap-2 pt-1">
               <span class="text-primary text-sm font-semibold"
                 >KES {{ Number(product.price).toLocaleString() }}</span
@@ -86,18 +97,25 @@
                 <Button
                   size="icon"
                   variant="outline"
-                  class="h-7 w-7"
+                  type="button"
+                  class="h-8 w-8"
+                  :aria-label="`Remove one ${product.name}`"
                   @click="changeQty(product.id, store.id.toString(), -1)"
                   :disabled="qty(product.id) === 0"
                 >
                   <Minus class="h-3 w-3" />
                 </Button>
-                <span class="w-6 text-center text-xs font-medium">{{ qty(product.id) }}</span>
+                <span class="w-6 text-center text-xs font-medium" aria-live="polite">{{
+                  qty(product.id)
+                }}</span>
                 <Button
                   size="icon"
                   variant="outline"
-                  class="h-7 w-7"
+                  type="button"
+                  class="h-8 w-8"
+                  :aria-label="`Add one ${product.name}`"
                   @click="changeQty(product.id, store.id.toString(), 1)"
+                  :disabled="atStockLimit(product)"
                 >
                   <Plus class="h-3 w-3" />
                 </Button>
@@ -119,7 +137,7 @@
     >
       <Card
         v-if="totalItems > 0"
-        class="bg-background/95 border-primary/30 fixed right-4 bottom-4 left-4 shadow-lg backdrop-blur-sm md:right-6 md:left-auto md:w-80"
+        class="bg-background/95 border-primary/30 fixed right-4 bottom-24 left-4 z-40 shadow-lg backdrop-blur-sm md:right-6 md:left-auto md:w-80"
       >
         <CardContent class="flex items-center justify-between gap-4 p-4">
           <div class="flex items-center gap-3">
