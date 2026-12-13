@@ -1,15 +1,17 @@
 import { auth } from "~~/server/lib/auth";
-import { getUserDashboardStats } from "~~/server/services/dashboard.service";
+import {
+  getUserDashboardStats,
+  isDashboardRange,
+  type DashboardRange,
+} from "~~/server/services/dashboard.service";
 
+/** GET /api/dashboard?range=7d|30d|90d|12m — the owner's KPIs, trends and insights. */
 export default defineEventHandler(async (event) => {
-  const session = await auth.api.getSession({
-    headers: event.headers,
-  });
+  const session = await auth.api.getSession({ headers: event.headers });
   if (!session) {
-    throw createError({
-      statusCode: 401,
-      message: "Unauthorized",
-    });
+    throw createError({ statusCode: 401, message: "Unauthorized" });
   }
-  return await getUserDashboardStats(session.user.id);
+  const { range } = getQuery(event);
+  const selected: DashboardRange = isDashboardRange(range) ? range : "30d";
+  return await getUserDashboardStats(session.user.id, selected);
 });

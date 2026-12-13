@@ -1,19 +1,13 @@
-import { auth } from "~~/server/lib/auth";
 import { getFormById } from "~~/server/services/form.service";
 import { getFormGroups } from "~~/server/services/group.service";
 import { getFormSubmissions } from "~~/server/services/submissions.service";
 import { exportToExcel } from "~~/server/utils/excel";
+import { requireFormOwner } from "~~/server/utils/form-owner";
 
 export default defineEventHandler(async (event) => {
   try {
-    const formId = getRouterParam(event, "id");
-    if (!formId) {
-      throw createError({ statusCode: 404, message: "Not Found" });
-    }
-    const session = await auth.api.getSession({ headers: event.headers });
-    if (!session) {
-      throw createError({ statusCode: 401, message: "Unauthenticated" });
-    }
+    const { form: ownedForm } = await requireFormOwner(event, getRouterParam(event, "id"));
+    const formId = ownedForm.id;
 
     const query = getQuery(event);
     let submissions = await getFormSubmissions(formId);

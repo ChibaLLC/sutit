@@ -98,7 +98,8 @@
     <div v-if="grandTotal > 0" class="space-y-4">
       <Separator />
       <div class="text-muted-foreground flex justify-between text-sm">
-        <span>Form fee</span><span>KES {{ Number(form.price).toLocaleString() }}</span>
+        <span>Form fee</span
+        ><span>KES {{ Math.round(Number(form.price) || 0).toLocaleString() }}</span>
       </div>
       <div v-if="productDetails.length" class="text-muted-foreground flex justify-between text-sm">
         <span>Products</span><span>KES {{ productsTotal.toLocaleString() }}</span>

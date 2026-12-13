@@ -18,6 +18,61 @@ import { sendMail } from "./email.service";
 import { getFormById } from "./form.service";
 import { processFormPayment } from "./payment.service";
 
+/** M-Pesa only charges whole shillings; round decimal prices the same way everywhere. */
+export const toWholeShillings = (value: unknown) => Math.max(0, Math.round(Number(value) || 0));
+
+export type SubmissionPaymentStatus = "free" | "paid" | "partial" | "unpaid" | "failed" | "group";
+
+const latestPaymentFailed = (paymentRows: any[]) => {
+  const latest = [...paymentRows].sort(
+    (x, y) => new Date(y.createdAt).getTime() - new Date(x.createdAt).getTime(),
+  )[0];
+  return latest?.status === "failed" || latest?.status === "cancelled";
+};
+
+/**
+ * Money figures for one submission, derived from what was actually charged and paid.
+ * `pricePaid` is the amount charged (form fee + products) and is set before payment,
+ * so it must never be read as "money received" on its own.
+ */
+export const computeSubmissionTotals = (submission: any) => {
+  const productsTotal = (submission.storeResponses ?? []).reduce(
+    (sum: number, r: any) => sum + (Number(r.total) || 0),
+    0,
+  );
+  const total = Number(submission.pricePaid ?? productsTotal) || 0;
+  const formFee = Math.max(0, total - productsTotal);
+  const paymentRows = (submission.payments ?? []).map((fp: any) => fp.payment).filter(Boolean);
+  const amountPaid = paymentRows
+    .filter((p: any) => p.status === "completed")
+    .reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0);
+
+  let paymentStatus: SubmissionPaymentStatus;
+  if (total <= 0) paymentStatus = "free";
+  else if (amountPaid >= total) paymentStatus = "paid";
+  else if (amountPaid > 0) paymentStatus = "partial";
+  else if (!paymentRows.length && submission.groupMembers?.length) paymentStatus = "group";
+  else if (submission.status === "failed_payment" || latestPaymentFailed(paymentRows))
+    // Older rows never got "failed_payment" (the enum value was missing), so also trust
+    // the latest payment attempt.
+    paymentStatus = "failed";
+  else paymentStatus = "unpaid";
+
+  return {
+    formFee,
+    productsTotal,
+    total,
+    amountPaid,
+    balance: Math.max(0, total - amountPaid),
+    paymentStatus,
+  };
+};
+
+const withTotals = <T>(submission: T) => ({
+  ...(submission as any),
+  totals: computeSubmissionTotals(submission),
+});
+
 function generateToken(): string {
   return randomBytes(32).toString("hex");
 }
@@ -192,22 +247,27 @@ export const submitForm = async (
         }
       }
 
-      const total = parseInt(storeItem.price) * quantity;
+      const unitPrice = toWholeShillings(storeItem.price);
+      const total = unitPrice * quantity;
       storeTotal += total;
 
       await tx.insert(storeResponses).values({
         submissionId: submission.id,
         storeItemId: storeItem.id,
         quantity: quantity,
-        price: parseInt(storeItem.price),
+        price: unitPrice,
         total,
       });
-      await tx.update(storeItems).set({
-        quantity: storeItem.quantity ? storeItem.quantity - quantity : 0,
-      });
+      // Only this item's stock changes, and only when stock is tracked.
+      if (!storeItem.isInfinite) {
+        await tx
+          .update(storeItems)
+          .set({ quantity: Math.max(0, (storeItem.quantity ?? 0) - quantity) })
+          .where(eq(storeItems.id, storeItem.id));
+      }
     }
     // 5. Compute final total = base form price + store items total
-    const totalPaid = (parseInt(form.price || "0") ?? 0) + storeTotal;
+    const totalPaid = toWholeShillings(form.price) + storeTotal;
 
     await tx
       .update(formSubmissions)
@@ -312,8 +372,56 @@ export const getFormSubmissions = async (formId: string) => {
         },
       },
     },
+    orderBy: (s, { desc }) => [desc(s.submittedAt)],
   });
-  return submissions;
+  return submissions.map(withTotals);
+};
+
+/** Headline numbers for a form's submissions, computed from real payments. */
+export const summarizeSubmissions = (submissions: ReturnType<typeof withTotals>[]) => {
+  const summary = {
+    total: submissions.length,
+    completed: 0,
+    pending: 0,
+    failedPayment: 0,
+    paid: 0,
+    awaitingPayment: 0,
+    revenue: 0,
+    formFeeRevenue: 0,
+    productRevenue: 0,
+    outstanding: 0,
+    withProducts: 0,
+    pendingDispatch: 0,
+    dispatched: 0,
+    delivered: 0,
+    checkedIn: 0,
+  };
+  for (const s of submissions) {
+    const t = s.totals;
+    if (s.status === "completed") summary.completed++;
+    if (s.status === "pending" || s.status === "processing") summary.pending++;
+    if (t.paymentStatus === "failed") summary.failedPayment++;
+    if (t.paymentStatus === "paid") summary.paid++;
+    if (["unpaid", "partial", "failed"].includes(t.paymentStatus)) {
+      summary.awaitingPayment++;
+      summary.outstanding += t.balance;
+    }
+    summary.revenue += t.amountPaid;
+    if (t.amountPaid > 0) {
+      // Attribute received money to products first, the rest to the form fee.
+      const toProducts = Math.min(t.amountPaid, t.productsTotal);
+      summary.productRevenue += toProducts;
+      summary.formFeeRevenue += t.amountPaid - toProducts;
+    }
+    if (s.storeResponses?.length) {
+      summary.withProducts++;
+      if (!s.dispatch) summary.pendingDispatch++;
+    }
+    if (s.dispatch?.status === "dispatched") summary.dispatched++;
+    if (s.dispatch?.status === "delivered") summary.delivered++;
+    if (s.metadata?.checkin?.checkedInAt) summary.checkedIn++;
+  }
+  return summary;
 };
 
 export const getSubmissionById = async (submissionId: string) => {
@@ -366,6 +474,7 @@ export const getSubmissionById = async (submissionId: string) => {
     } else {
       submission.tat = null;
     }
+    return withTotals(submission);
   }
 
   return submission;
@@ -581,7 +690,9 @@ export const getSubmissionDisplayName = (submission: any): string => {
   const responses = submission.responses || [];
   const nameField =
     responses.find((r: any) => /full\s*name/i.test(r.field?.label || "")) ||
-    responses.find((r: any) => /name/i.test(r.field?.label || "") && !/email/i.test(r.field?.label || ""));
+    responses.find(
+      (r: any) => /name/i.test(r.field?.label || "") && !/email/i.test(r.field?.label || ""),
+    );
   return nameField?.value?.toString().trim() || "Participant";
 };
 
@@ -624,7 +735,10 @@ const codesMatch = (expected: string | undefined, given: string | undefined) => 
  * Loads a submission for the public participant page, verifying the check-in code.
  * Wrong IDs and wrong codes give the same 404, so codes can't be probed.
  */
-export const getSubmissionByCheckinCode = async (submissionId: string, code: string | undefined) => {
+export const getSubmissionByCheckinCode = async (
+  submissionId: string,
+  code: string | undefined,
+) => {
   const notFound = createError({ statusCode: 404, statusMessage: "Invalid or expired link" });
   if (!/^[0-9a-f-]{36}$/i.test(submissionId)) throw notFound;
 
@@ -703,7 +817,10 @@ export const checkInSubmission = async (formId: string, submissionId: string, us
     };
   }
 
-  return { alreadyCheckedIn: false, checkin: (updated.metadata as any).checkin as SubmissionCheckin };
+  return {
+    alreadyCheckedIn: false,
+    checkin: (updated.metadata as any).checkin as SubmissionCheckin,
+  };
 };
 
 /** Clears the check-in time (for mistakes). Leaves any recorded distance intact. */

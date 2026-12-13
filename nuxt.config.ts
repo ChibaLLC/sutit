@@ -43,6 +43,8 @@ export default defineNuxtConfig({
     "/about": { prerender: true },
     "/contact": { prerender: true },
     "/templates": { prerender: true },
+    // Analytics moved onto the main dashboard; keep old links working.
+    "/dashboard/analytics": { redirect: { to: "/dashboard", statusCode: 301 } },
     // "/marketplace": { prerender: true },
   },
   site: {},

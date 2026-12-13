@@ -79,12 +79,30 @@
     return formatSecondsToDetailedTime(submission.value.tat).formatted;
   });
 
-  const totalAmount = computed(() => {
-    if (!submission.value?.storeResponses?.length) return 0;
-    return submission.value.storeResponses.reduce(
-      (sum: number, item: any) => sum + (item.total || 0),
-      0,
-    );
+  // Server-computed (see computeSubmissionTotals): total = form fee + products,
+  // amountPaid = completed M-Pesa payments only.
+  const totals = computed(
+    () =>
+      submission.value?.totals ?? {
+        formFee: 0,
+        productsTotal: 0,
+        total: 0,
+        amountPaid: 0,
+        balance: 0,
+        paymentStatus: "free",
+      },
+  );
+  const kes = (n: number) => `KES ${Math.round(n || 0).toLocaleString()}`;
+  /** Lines for the money summary, shared by the page and the PDFs. */
+  const moneyLines = computed(() => {
+    const t = totals.value;
+    const lines: [string, string][] = [];
+    if (t.formFee > 0) lines.push(["Form fee", kes(t.formFee)]);
+    if (t.productsTotal > 0) lines.push(["Products", kes(t.productsTotal)]);
+    lines.push(["Total due", kes(t.total)]);
+    if (t.total > 0) lines.push(["Paid", kes(t.amountPaid)]);
+    if (t.balance > 0) lines.push(["Balance", kes(t.balance)]);
+    return lines;
   });
 
   const authStore = useAuthStore();
@@ -219,7 +237,10 @@
         });
         y += 10;
         doc.setFont("helvetica", "bold");
-        doc.text(`Grand Total: Kes ${totalAmount.value}`, 20, y);
+        for (const [label, value] of moneyLines.value) {
+          doc.text(`${label}: ${value}`, 20, y);
+          y += 6;
+        }
       }
 
       // Footer
@@ -250,7 +271,10 @@
         y += 10;
         doc.setFont("helvetica", "bold");
         doc.setTextColor(51, 65, 85);
-        doc.text(`Total: Kes ${totalAmount.value}`, 20, y);
+        for (const [label, value] of moneyLines.value) {
+          doc.text(`${label}: ${value}`, 20, y);
+          y += 6;
+        }
       }
 
       // Footer
@@ -403,7 +427,10 @@
         y += 10;
         doc.setFont("helvetica", "bold");
         doc.setFontSize(11);
-        doc.text(`Total Paid: Kes ${totalAmount.value}`, 20, y);
+        for (const [label, value] of moneyLines.value) {
+          doc.text(`${label}: ${value}`, 20, y);
+          y += 6;
+        }
       }
 
       // Footer
@@ -733,9 +760,24 @@
                 </div>
 
                 <!-- Total Amount -->
-                <div class="border-border flex items-center justify-between border-t pt-4">
-                  <span class="text-muted-foreground text-lg font-semibold">Total Amount:</span>
-                  <span class="text-primary text-xl font-bold">Kes {{ totalAmount }}</span>
+                <div class="border-border space-y-1.5 border-t pt-4 text-sm">
+                  <div
+                    v-for="[label, value] in moneyLines"
+                    :key="label"
+                    class="flex items-center justify-between"
+                    :class="label === 'Total due' ? 'text-base font-semibold' : ''"
+                  >
+                    <span :class="label === 'Total due' ? '' : 'text-muted-foreground'">{{
+                      label
+                    }}</span>
+                    <span
+                      :class="[
+                        label === 'Total due' ? 'text-primary text-lg font-bold' : 'font-medium',
+                        label === 'Balance' ? 'text-amber-600' : '',
+                      ]"
+                      >{{ value }}</span
+                    >
+                  </div>
                 </div>
               </div>
             </CardContent>
@@ -871,9 +913,24 @@
 
                 <Separator class="my-4" />
 
-                <div class="flex justify-between">
-                  <span class="text-muted-foreground text-base font-semibold">Total:</span>
-                  <span class="text-primary text-lg font-bold">Kes {{ totalAmount }}</span>
+                <div class="border-border space-y-1.5 border-t pt-4 text-sm">
+                  <div
+                    v-for="[label, value] in moneyLines"
+                    :key="label"
+                    class="flex items-center justify-between"
+                    :class="label === 'Total due' ? 'text-base font-semibold' : ''"
+                  >
+                    <span :class="label === 'Total due' ? '' : 'text-muted-foreground'">{{
+                      label
+                    }}</span>
+                    <span
+                      :class="[
+                        label === 'Total due' ? 'text-primary text-lg font-bold' : 'font-medium',
+                        label === 'Balance' ? 'text-amber-600' : '',
+                      ]"
+                      >{{ value }}</span
+                    >
+                  </div>
                 </div>
               </div>
             </CardContent>

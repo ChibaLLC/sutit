@@ -188,13 +188,13 @@
 
     if (filters.value.priceRange.min) {
       filtered = filtered.filter(
-        (s) => (s.pricePaid || 0) >= parseFloat(filters.value.priceRange.min),
+        (s) => (s.totals?.total ?? s.pricePaid ?? 0) >= parseFloat(filters.value.priceRange.min),
       );
     }
 
     if (filters.value.priceRange.max) {
       filtered = filtered.filter(
-        (s) => (s.pricePaid || 0) <= parseFloat(filters.value.priceRange.max),
+        (s) => (s.totals?.total ?? s.pricePaid ?? 0) <= parseFloat(filters.value.priceRange.max),
       );
     }
 
@@ -214,8 +214,8 @@
           bValue = new Date(b.submittedAt);
           break;
         case "pricePaid":
-          aValue = a.pricePaid || 0;
-          bValue = b.pricePaid || 0;
+          aValue = a.totals?.amountPaid ?? 0;
+          bValue = b.totals?.amountPaid ?? 0;
           break;
         case "status":
           aValue = a.status;
@@ -233,36 +233,74 @@
     return filtered;
   });
 
+  // Money figures come from `totals`, computed server-side from completed M-Pesa payments.
+  // `pricePaid` is the amount charged (set before payment), so it is never summed as revenue.
   const stats = computed(() => {
     const data = filteredSubmissions.value;
-    const total = data.length;
-    const completed = data.filter((s) => s.status === "completed").length;
-    const pending = data.filter((s) => s.status === "pending").length;
-    const failedPayment = data.filter((s) => s.status === "failed_payment").length;
-    const totalRevenue = data.reduce((sum, s) => sum + (s.pricePaid ?? 0), 0);
-    const storeRevenue = data.reduce(
-      (sum, s) =>
-        sum + (s.storeResponses?.reduce((storeSum, sr) => storeSum + (sr.total || 0), 0) || 0),
-      0,
-    );
-    const withProducts = data.filter((s) => s.storeResponses?.length > 0).length;
-    const pendingDispatch = data.filter((s) => s.storeResponses?.length > 0 && !s.dispatch).length;
-    const dispatched = data.filter((s) => s.dispatch?.status === "dispatched").length;
-    const delivered = data.filter((s) => s.dispatch?.status === "delivered").length;
-
-    return {
-      total,
-      completed,
-      pending,
-      failedPayment,
-      totalRevenue,
-      storeRevenue,
-      withProducts,
-      pendingDispatch,
-      dispatched,
-      delivered,
+    const out = {
+      total: data.length,
+      completed: 0,
+      pending: 0,
+      failedPayment: 0,
+      awaitingPayment: 0,
+      outstanding: 0,
+      revenue: 0,
+      formFeeRevenue: 0,
+      productRevenue: 0,
+      withProducts: 0,
+      pendingDispatch: 0,
+      dispatched: 0,
+      delivered: 0,
+      checkedIn: 0,
     };
+    for (const s of data) {
+      const t = s.totals ?? {};
+      if (s.status === "completed") out.completed++;
+      if (s.status === "pending" || s.status === "processing") out.pending++;
+      if (t.paymentStatus === "failed") out.failedPayment++;
+      if (["unpaid", "partial", "failed"].includes(t.paymentStatus)) {
+        out.awaitingPayment++;
+        out.outstanding += t.balance ?? 0;
+      }
+      const paid = t.amountPaid ?? 0;
+      out.revenue += paid;
+      const toProducts = Math.min(paid, t.productsTotal ?? 0);
+      out.productRevenue += toProducts;
+      out.formFeeRevenue += paid - toProducts;
+      if (s.storeResponses?.length) {
+        out.withProducts++;
+        if (!s.dispatch) out.pendingDispatch++;
+      }
+      if (s.dispatch?.status === "dispatched") out.dispatched++;
+      if (s.dispatch?.status === "delivered") out.delivered++;
+      if (s.metadata?.checkin?.checkedInAt) out.checkedIn++;
+    }
+    return out;
   });
+
+  const completionRate = computed(() =>
+    stats.value.total ? Math.round((stats.value.completed / stats.value.total) * 100) : 0,
+  );
+  const hasStores = computed(
+    () => (form.value?.stores?.length ?? 0) > 0 || stats.value.withProducts > 0,
+  );
+
+  const paymentBadge: Record<string, { label: string; class: string }> = {
+    paid: { label: "Paid", class: "bg-green-100 text-green-800 hover:bg-green-100" },
+    free: { label: "Free", class: "bg-slate-100 text-slate-700 hover:bg-slate-100" },
+    partial: { label: "Part paid", class: "bg-amber-100 text-amber-800 hover:bg-amber-100" },
+    unpaid: {
+      label: "Awaiting payment",
+      class: "bg-yellow-100 text-yellow-800 hover:bg-yellow-100",
+    },
+    failed: { label: "Payment failed", class: "bg-red-100 text-red-800 hover:bg-red-100" },
+    group: { label: "Group", class: "bg-blue-100 text-blue-800 hover:bg-blue-100" },
+  };
+  const getPaymentBadge = (submission: any) =>
+    paymentBadge[submission.totals?.paymentStatus] ?? {
+      label: submission.status ?? "unknown",
+      class: "",
+    };
 
   const currentPage = ref(1);
   const itemsPerPage = ref(10);
@@ -287,7 +325,7 @@
   );
 
   const formatCurrency = (amount: number) => {
-    return `Kes ${amount.toLocaleString()}`;
+    return `KES ${Math.round(amount || 0).toLocaleString()}`;
   };
 
   const clearFilters = () => {
@@ -559,7 +597,9 @@
         `/api/forms/${route.params.id}/submissions/${submission.id}/distance`,
         {
           method: "PATCH",
-          body: { distanceKm: distanceForm.value.distanceKm === "" ? null : distanceForm.value.distanceKm },
+          body: {
+            distanceKm: distanceForm.value.distanceKm === "" ? null : distanceForm.value.distanceKm,
+          },
         },
       );
       updateLocalCheckin(submission, res.checkin);
@@ -926,13 +966,16 @@
         </p>
       </Card>
 
-      <!-- Dashboard Stats -->
-      <div class="mb-6 grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5">
-        <Card class="p-6">
-          <div class="flex items-center justify-between">
+      <!-- Dashboard Stats (respect the active filters) -->
+      <div class="mb-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <Card class="p-5">
+          <div class="flex items-start justify-between gap-2">
             <div>
-              <p class="text-muted-foreground text-sm font-medium">Total Submissions</p>
-              <p class="text-2xl font-bold">{{ stats.total }}</p>
+              <p class="text-muted-foreground text-sm font-medium">Responses</p>
+              <p class="text-2xl font-bold">{{ stats.total.toLocaleString() }}</p>
+              <p class="text-muted-foreground mt-1 text-xs">
+                {{ stats.completed }} completed · {{ completionRate }}%
+              </p>
             </div>
             <div class="flex h-8 w-8 items-center justify-center rounded-full bg-blue-100">
               <FileSpreadsheet class="h-4 w-4 text-blue-600" />
@@ -940,26 +983,30 @@
           </div>
         </Card>
 
-        <Card class="p-6">
-          <div class="flex items-center justify-between">
+        <Card class="p-5">
+          <div class="flex items-start justify-between gap-2">
             <div>
-              <p class="text-muted-foreground text-sm font-medium">Completed</p>
-              <p class="text-2xl font-bold text-green-600">
-                {{ stats.completed }}
+              <p class="text-muted-foreground text-sm font-medium">Collected</p>
+              <p class="text-2xl font-bold text-green-600">{{ formatCurrency(stats.revenue) }}</p>
+              <p v-if="hasStores" class="text-muted-foreground mt-1 text-xs">
+                Fees {{ formatCurrency(stats.formFeeRevenue) }} · Products
+                {{ formatCurrency(stats.productRevenue) }}
               </p>
+              <p v-else class="text-muted-foreground mt-1 text-xs">Completed M-Pesa payments</p>
             </div>
             <div class="flex h-8 w-8 items-center justify-center rounded-full bg-green-100">
-              <Eye class="h-4 w-4 text-green-600" />
+              <CreditCard class="h-4 w-4 text-green-600" />
             </div>
           </div>
         </Card>
 
-        <Card class="p-6">
-          <div class="flex items-center justify-between">
+        <Card class="p-5">
+          <div class="flex items-start justify-between gap-2">
             <div>
-              <p class="text-muted-foreground text-sm font-medium">Pending</p>
-              <p class="text-2xl font-bold text-yellow-600">
-                {{ stats.pending }}
+              <p class="text-muted-foreground text-sm font-medium">Awaiting payment</p>
+              <p class="text-2xl font-bold text-yellow-600">{{ stats.awaitingPayment }}</p>
+              <p class="text-muted-foreground mt-1 text-xs">
+                {{ formatCurrency(stats.outstanding) }} outstanding
               </p>
             </div>
             <div class="flex h-8 w-8 items-center justify-center rounded-full bg-yellow-100">
@@ -968,13 +1015,17 @@
           </div>
         </Card>
 
-        <Card class="p-6" v-if="stats.failedPayment > 0">
-          <div class="flex items-center justify-between">
+        <Card class="p-5">
+          <div class="flex items-start justify-between gap-2">
             <div>
-              <p class="text-muted-foreground text-sm font-medium">Failed Payments</p>
-              <p class="text-2xl font-bold text-red-600">
+              <p class="text-muted-foreground text-sm font-medium">Failed payments</p>
+              <p
+                class="text-2xl font-bold"
+                :class="stats.failedPayment ? 'text-red-600' : 'text-muted-foreground'"
+              >
                 {{ stats.failedPayment }}
               </p>
+              <p class="text-muted-foreground mt-1 text-xs">STK push cancelled or failed</p>
             </div>
             <div class="flex h-8 w-8 items-center justify-center rounded-full bg-red-100">
               <CreditCard class="h-4 w-4 text-red-600" />
@@ -982,58 +1033,59 @@
           </div>
         </Card>
 
-        <Card class="p-6">
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-muted-foreground text-sm font-medium">Total Revenue</p>
-              <p class="text-2xl font-bold">
-                {{ formatCurrency(stats.totalRevenue + stats.storeRevenue) }}
-              </p>
+        <template v-if="hasStores">
+          <Card class="p-5">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <p class="text-muted-foreground text-sm font-medium">Pending dispatch</p>
+                <p class="text-2xl font-bold text-yellow-600">{{ stats.pendingDispatch }}</p>
+                <p class="text-muted-foreground mt-1 text-xs">
+                  of {{ stats.withProducts }} with products
+                </p>
+              </div>
+              <div class="flex h-8 w-8 items-center justify-center rounded-full bg-yellow-100">
+                <Package class="h-4 w-4 text-yellow-600" />
+              </div>
             </div>
-            <div class="flex h-8 w-8 items-center justify-center rounded-full bg-purple-100">
-              <CreditCard class="h-4 w-4 text-purple-600" />
-            </div>
-          </div>
-        </Card>
+          </Card>
 
-        <Card class="p-6">
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-muted-foreground text-sm font-medium">Pending Dispatch</p>
-              <p class="text-2xl font-bold text-yellow-600">
-                {{ stats.pendingDispatch }}
-              </p>
+          <Card class="p-5">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <p class="text-muted-foreground text-sm font-medium">Dispatched</p>
+                <p class="text-2xl font-bold text-blue-600">{{ stats.dispatched }}</p>
+              </div>
+              <div class="flex h-8 w-8 items-center justify-center rounded-full bg-blue-100">
+                <Truck class="h-4 w-4 text-blue-600" />
+              </div>
             </div>
-            <div class="flex h-8 w-8 items-center justify-center rounded-full bg-yellow-100">
-              <Package class="h-4 w-4 text-yellow-600" />
-            </div>
-          </div>
-        </Card>
+          </Card>
 
-        <Card class="p-6">
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-muted-foreground text-sm font-medium">Dispatched</p>
-              <p class="text-2xl font-bold text-blue-600">
-                {{ stats.dispatched }}
-              </p>
+          <Card class="p-5">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <p class="text-muted-foreground text-sm font-medium">Delivered</p>
+                <p class="text-2xl font-bold text-green-600">{{ stats.delivered }}</p>
+              </div>
+              <div class="flex h-8 w-8 items-center justify-center rounded-full bg-green-100">
+                <PackageCheck class="h-4 w-4 text-green-600" />
+              </div>
             </div>
-            <div class="flex h-8 w-8 items-center justify-center rounded-full bg-blue-100">
-              <Truck class="h-4 w-4 text-blue-600" />
-            </div>
-          </div>
-        </Card>
+          </Card>
+        </template>
 
-        <Card class="p-6">
-          <div class="flex items-center justify-between">
+        <Card v-if="stats.checkedIn" class="p-5">
+          <div class="flex items-start justify-between gap-2">
             <div>
-              <p class="text-muted-foreground text-sm font-medium">Delivered</p>
-              <p class="text-2xl font-bold text-green-600">
-                {{ stats.delivered }}
+              <p class="text-muted-foreground text-sm font-medium">Checked in</p>
+              <p class="text-2xl font-bold">{{ stats.checkedIn }}</p>
+              <p class="text-muted-foreground mt-1 text-xs">
+                {{ stats.total ? Math.round((stats.checkedIn / stats.total) * 100) : 0 }}% of
+                responses
               </p>
             </div>
             <div class="flex h-8 w-8 items-center justify-center rounded-full bg-green-100">
-              <PackageCheck class="h-4 w-4 text-green-600" />
+              <Eye class="h-4 w-4 text-green-600" />
             </div>
           </div>
         </Card>
@@ -1294,7 +1346,7 @@
                           {{ field.label }}
                         </th>
                         <th class="min-w-[100px] px-4 py-3 text-left text-sm font-medium">
-                          Price Paid
+                          Amount
                         </th>
                         <th class="min-w-[120px] px-4 py-3 text-left text-sm font-medium">
                           Payment Ref
@@ -1350,28 +1402,8 @@
                           </div>
                         </td>
                         <td class="px-4 py-4">
-                          <Badge
-                            :variant="
-                              submission.status === 'completed'
-                                ? 'default'
-                                : submission.status === 'failed_payment'
-                                  ? 'destructive'
-                                  : 'secondary'
-                            "
-                            :class="{
-                              'bg-yellow-100 text-yellow-800 hover:bg-yellow-100':
-                                submission.status === 'pending',
-                              'bg-red-100 text-red-800 hover:bg-red-100': submission.payments
-                                ? submission.payments.payment?.status === 'failed'
-                                : false,
-                            }"
-                            class="capitalize"
-                          >
-                            {{
-                              submission.payments
-                                ? submission.payments.payment?.status
-                                : submission.status
-                            }}
+                          <Badge variant="secondary" :class="getPaymentBadge(submission).class">
+                            {{ getPaymentBadge(submission).label }}
                           </Badge>
                         </td>
                         <td class="px-4 py-4">
@@ -1382,7 +1414,12 @@
                               :title="new Date(getCheckin(submission).checkedInAt).toLocaleString()"
                             >
                               <UserCheck class="mr-1 h-3 w-3" />
-                              {{ new Date(getCheckin(submission).checkedInAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }}
+                              {{
+                                new Date(getCheckin(submission).checkedInAt).toLocaleTimeString(
+                                  [],
+                                  { hour: "2-digit", minute: "2-digit" },
+                                )
+                              }}
                             </Badge>
                             <span
                               v-if="getCheckin(submission).distanceKm != null"
@@ -1421,7 +1458,13 @@
                         </td>
                         <td class="px-4 py-4">
                           <span class="font-medium">
-                            {{ formatCurrency(submission.pricePaid || 0) }}
+                            {{ formatCurrency(submission.totals?.amountPaid ?? 0) }}
+                          </span>
+                          <span
+                            v-if="(submission.totals?.balance ?? 0) > 0"
+                            class="text-muted-foreground block text-xs"
+                          >
+                            of {{ formatCurrency(submission.totals.total) }}
                           </span>
                         </td>
                         <td class="px-4 py-4">
@@ -1542,7 +1585,10 @@
                             </Button>
 
                             <Button
-                              v-if="submission.status === 'completed' && !getCheckin(submission)?.checkedInAt"
+                              v-if="
+                                submission.status === 'completed' &&
+                                !getCheckin(submission)?.checkedInAt
+                              "
                               size="sm"
                               variant="ghost"
                               class="h-8 px-2 text-green-600 hover:bg-green-50 hover:text-green-700"
@@ -1834,8 +1880,8 @@
             </AlertDialogTitle>
             <AlertDialogDescription>
               <template v-if="smsForm.kind === 'pass'">
-                Each paid participant gets an SMS with a link to their personal QR pass, sent to
-                the number they paid with.
+                Each paid participant gets an SMS with a link to their personal QR pass, sent to the
+                number they paid with.
               </template>
               <template v-else>
                 Each checked-in participant gets an SMS with a link to submit the distance they

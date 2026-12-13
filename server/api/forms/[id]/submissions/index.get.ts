@@ -1,33 +1,13 @@
-import { auth } from "~~/server/lib/auth";
-import { getFormSubmissions } from "~~/server/services/submissions.service";
+import { getFormSubmissions, summarizeSubmissions } from "~~/server/services/submissions.service";
+import { requireFormOwner } from "~~/server/utils/form-owner";
 
 export default defineEventHandler(async (event) => {
-  try {
-    const formId = getRouterParam(event, "id");
-    if (!formId) {
-      throw createError({
-        statusCode: 404,
-        message: "Not Found",
-      });
-    }
-    const session = await auth.api.getSession({
-      headers: event.headers,
-    });
-    if (!session) {
-      throw createError({
-        statusCode: 401,
-        message: "Unauthenticated",
-      });
-    }
-    const submissions = await getFormSubmissions(formId);
-    return {
-      data: submissions,
-      success: true,
-    };
-  } catch (e) {
-    throw createError({
-      message: e.message || "An error occurred",
-      statusCode: e.statusCode || 500,
-    });
-  }
+  // Only the form owner may list responses (they contain personal data and payments).
+  const { form } = await requireFormOwner(event, getRouterParam(event, "id"));
+  const submissions = await getFormSubmissions(form.id);
+  return {
+    data: submissions,
+    summary: summarizeSubmissions(submissions),
+    success: true,
+  };
 });

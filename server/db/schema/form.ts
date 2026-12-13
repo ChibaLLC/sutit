@@ -29,6 +29,8 @@ export const submissionStatusEnum = pgEnum("submission_status", [
   "partial",
   "abandoned",
   "processing",
+  // Set by the M-Pesa callback when an STK push fails or is cancelled.
+  "failed_payment",
 ]);
 
 export const ticketStatusEnum = pgEnum("ticket_status", [
