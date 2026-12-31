@@ -1,7 +1,9 @@
 <script setup lang="ts">
   import { ArrowLeft, ArrowRight, Check, Loader2 } from "lucide-vue-next";
   import { ref, computed, watch } from "vue";
+  import { toast } from "vue-sonner";
   import type { FormSchema, PageSchema, Store } from "~~/shared/types";
+  import { findFormIssues, type FormIssueStep } from "~~/shared/utils/form-issues";
 
   const emit = defineEmits<{
     submit: [form: FormSchema];
@@ -116,37 +118,83 @@
   const reviewStep = computed(() => (formType.value === "product" ? 7 : 6));
   const productsStep = 5;
 
-  const payoutValid = computed(() => {
+  const payoutProblem = computed(() => {
     const needsPayout = isPaid.value || formType.value === "product";
-    if (!needsPayout) return true;
-    if (!payoutMethod.value) return false;
+    if (!needsPayout) return null;
     if (payoutMethod.value === "phone") {
-      return /^(?:254|\+254|0)?[17]\d{8}$/.test(payoutPhone.value.trim());
+      return /^(?:254|\+254|0)?[17]\d{8}$/.test(payoutPhone.value.trim())
+        ? null
+        : "Enter a valid M-Pesa phone number, e.g. 0712345678.";
     }
     if (payoutMethod.value === "till") {
-      return /^\d{5,10}$/.test(payoutTill.value.trim());
+      return /^\d{5,10}$/.test(payoutTill.value.trim())
+        ? null
+        : "Enter a valid till number (5 to 10 digits).";
     }
     if (payoutMethod.value === "paybill") {
-      return (
-        /^\d{5,10}$/.test(payoutPaybill.value.trim()) && payoutAccountNumber.value.trim().length > 0
-      );
+      if (!/^\d{5,10}$/.test(payoutPaybill.value.trim())) {
+        return "Enter a valid paybill number (5 to 10 digits).";
+      }
+      return payoutAccountNumber.value.trim() ? null : "Enter the paybill account number.";
     }
-    return false;
+    return "Choose where your earnings should be sent: phone, till or paybill.";
   });
 
-  const canProceed = computed(() => {
-    if (uploadingImages.value) return false;
-    const step = currentStep.value;
-    if (step === 1) return formName.value.trim().length > 0 && formSlug.value.trim().length > 0;
-    if (step === 3) {
-      if (isPaid.value && !(price.value > 0)) return false;
-      return payoutValid.value;
+  /** Everything stopping the form from being saved, in step order. */
+  const problems = computed(() => {
+    const found: { step: number; message: string }[] = [];
+    if (!formName.value.trim()) found.push({ step: 1, message: "Give your form a name." });
+    else if (!formSlug.value.trim()) found.push({ step: 1, message: "Add a link for your form." });
+    if (isPaid.value && !(price.value > 0)) {
+      found.push({ step: 3, message: "Enter a price above 0, or make the form free." });
     }
-    return true;
+    if (payoutProblem.value) found.push({ step: 3, message: payoutProblem.value });
+
+    // The API only requires these when creating; existing forms may already have empty pages.
+    if (!isEdit.value) {
+      pages.value.forEach((page, i) => {
+        if (!page.fields.length) {
+          found.push({ step: 4, message: `Page ${i + 1} is empty. Add a field or remove the page.` });
+        }
+      });
+      if (formType.value === "product") {
+        stores.value.forEach((store, i) => {
+          if (!store.items.length) {
+            found.push({
+              step: productsStep,
+              message: `Store ${i + 1} has no products. Add one or remove the store.`,
+            });
+          }
+        });
+      }
+    }
+
+    const stepIds: Record<FormIssueStep, number> = {
+      basics: 1,
+      pricing: 3,
+      fields: 4,
+      products: productsStep,
+    };
+    for (const issue of findFormIssues(buildFormSchema())) {
+      found.push({ step: stepIds[issue.step], message: issue.message });
+    }
+    return found.sort((a, b) => a.step - b.step);
   });
+
+  const showProblems = (list: { message: string }[]) => {
+    const rest = list.length - 1;
+    toast.error(list[0].message, {
+      id: "form-problem",
+      description: rest ? `${rest} more thing${rest > 1 ? "s" : ""} to fix after this.` : undefined,
+      duration: 8000,
+    });
+  };
 
   const nextStep = () => {
-    if (canProceed.value && currentStep.value < steps.value.length) currentStep.value++;
+    if (uploadingImages.value || currentStep.value >= steps.value.length) return;
+    const blocking = problems.value.filter((p) => p.step === currentStep.value);
+    if (blocking.length) return showProblems(blocking);
+    currentStep.value++;
   };
 
   const prevStep = () => {
@@ -194,7 +242,13 @@
     return base;
   };
 
-  const handleSubmit = () => emit("submit", buildFormSchema());
+  const handleSubmit = () => {
+    if (problems.value.length) {
+      currentStep.value = problems.value[0].step;
+      return showProblems(problems.value);
+    }
+    emit("submit", buildFormSchema());
+  };
 
   const progressPercent = computed(
     () => ((currentStep.value - 1) / (steps.value.length - 1)) * 100,
@@ -385,7 +439,7 @@
           <ArrowLeft class="mr-2 h-4 w-4" /> Back
         </Button>
 
-        <Button v-if="currentStep < reviewStep" @click="nextStep" :disabled="!canProceed">
+        <Button v-if="currentStep < reviewStep" @click="nextStep" :disabled="uploadingImages">
           Continue <ArrowRight class="ml-2 h-4 w-4" />
         </Button>
 

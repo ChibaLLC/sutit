@@ -4,6 +4,7 @@
   import type { FormSchema } from "~~/shared/types";
 
   import { authHeaders } from "~/lib/auth-client";
+  import { formSaveErrorMessage } from "~/utils/form-save-error";
 
   definePageMeta({
     middleware: ["auth"],
@@ -26,22 +27,25 @@
       await navigateTo("/forms");
     } catch (error: any) {
       const status = error?.statusCode ?? error?.status;
-      const msg = error?.data?.message || error?.message || "Something went wrong";
 
-      if (status === 422 && error?.data?.errors) {
-        const errors = error.data.errors.slice(0, 3);
-        toast.error("Validation failed", {
+      if (status === 422 && error?.data?.data?.errors) {
+        const errors = error.data.data.errors.slice(0, 3);
+        toast.error("Please fix these before creating your form", {
+          duration: 10000,
           description: errors.map((e: any) => `${e.field}: ${e.message}`).join("\n"),
         });
       } else if (status === 409) {
-        toast.error("Slug already taken", {
-          description: "Please choose a different form name",
+        toast.error("That form link is already taken", {
+          description: "Go back to Basics and choose a different link.",
         });
       } else if (status === 401) {
         toast.error("Session expired");
         await navigateTo("/auth/login");
       } else {
-        toast.error("Failed to create form", { description: msg });
+        toast.error("Your form wasn't created", {
+          description: formSaveErrorMessage(error),
+          duration: 10000,
+        });
       }
     } finally {
       isSubmitting.value = false;

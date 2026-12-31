@@ -4,6 +4,7 @@
   import type { FormSchema } from "~~/shared/types";
 
   import { authHeaders } from "~/lib/auth-client";
+  import { formSaveErrorMessage } from "~/utils/form-save-error";
 
   definePageMeta({
     middleware: ["auth"],
@@ -35,7 +36,6 @@
       await navigateTo("/forms");
     } catch (err: any) {
       const status = err?.statusCode ?? err?.status;
-      const msg = err?.data?.message || err?.message || "Something went wrong";
 
       if (status === 404) {
         toast.error("Form not found");
@@ -44,7 +44,10 @@
         toast.error("Session expired");
         await navigateTo("/auth/login");
       } else {
-        toast.error("Failed to update form", { description: msg });
+        toast.error("Your changes weren't saved", {
+          description: formSaveErrorMessage(err),
+          duration: 10000,
+        });
       }
     } finally {
       isSubmitting.value = false;

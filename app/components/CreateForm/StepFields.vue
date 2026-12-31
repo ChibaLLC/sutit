@@ -22,6 +22,7 @@
   import { ref, computed, nextTick } from "vue";
   import type { FormField, PageSchema } from "~~/shared/types";
   import { descriptionText } from "~~/shared/utils/description";
+  import { FORM_LIMITS } from "~~/shared/utils/form-issues";
 
   const props = defineProps<{
     pages: PageSchema[];
@@ -605,16 +606,30 @@
                           <Input
                             v-model="editLabel"
                             class="h-9 text-sm"
+                            :aria-invalid="editLabel.length > FORM_LIMITS.fieldLabel"
                             @blur="flushFieldEdit(field.id)"
                           />
+                          <p
+                            v-if="editLabel.length > FORM_LIMITS.fieldLabel"
+                            class="text-destructive text-xs"
+                          >
+                            Too long: {{ editLabel.length }} of {{ FORM_LIMITS.fieldLabel }} characters
+                          </p>
                         </div>
                         <div class="space-y-1.5">
                           <Label class="text-xs">Placeholder</Label>
                           <Input
                             v-model="editPlaceholder"
                             class="h-9 text-sm"
+                            :aria-invalid="editPlaceholder.length > FORM_LIMITS.fieldPlaceholder"
                             @blur="flushFieldEdit(field.id)"
                           />
+                          <p
+                            v-if="editPlaceholder.length > FORM_LIMITS.fieldPlaceholder"
+                            class="text-destructive text-xs"
+                          >
+                            Too long: {{ editPlaceholder.length }} of {{ FORM_LIMITS.fieldPlaceholder }} characters
+                          </p>
                         </div>
                       </div>
 

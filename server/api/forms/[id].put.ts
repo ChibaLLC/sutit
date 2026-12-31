@@ -1,5 +1,6 @@
 import { auth } from "~~/server/lib/auth";
 import { updateForm } from "~~/server/services/form.service";
+import { toFormSaveError } from "~~/server/utils/form-save-error";
 
 export default defineEventHandler(async (event) => {
   const formId = getRouterParam(event, "id");
@@ -23,13 +24,6 @@ export default defineEventHandler(async (event) => {
   } catch (e: any) {
     console.error("Error updating form:", e);
 
-    if (e.message?.includes("not found")) {
-      throw createError({ statusCode: 404, message: e.message });
-    }
-
-    throw createError({
-      statusCode: 500,
-      message: e.message || "Failed to update form",
-    });
+    throw toFormSaveError(e);
   }
 });

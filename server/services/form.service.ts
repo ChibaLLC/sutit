@@ -13,6 +13,7 @@ import {
 } from "drizzle-orm";
 import type { Filters, FormSchema } from "~~/shared/types";
 import { descriptionHtml } from "~~/shared/utils/description";
+import { buildFieldName, findFormIssues } from "~~/shared/utils/form-issues";
 import { slugify } from "~~/shared/utils/form.schema";
 
 import db from "../db";
@@ -28,6 +29,7 @@ import {
   formStores,
   storeItems,
 } from "../db/schema";
+import { toFormSaveError } from "../utils/form-save-error";
 
 export type NewForm = InferInsertModel<typeof forms>;
 export type NewFormSection = InferInsertModel<typeof formPages>;
@@ -51,7 +53,16 @@ export const getUserForms = async (createdBy: string, options?: Filters) => {
   });
 };
 
+/** Rejects values the database can't store, naming the exact field to fix. */
+const assertFormFits = (payload: FormSchema) => {
+  const issues = findFormIssues(payload);
+  if (issues.length) {
+    throw createError({ statusCode: 422, message: issues[0].message });
+  }
+};
+
 export const createForm = async (payload: FormSchema) => {
+  assertFormFits(payload);
   const { stores, pages, ...formPayload } = payload;
   return db.transaction(async (tx) => {
     try {
@@ -120,8 +131,7 @@ export const createForm = async (payload: FormSchema) => {
             pageId: newPage.id,
             createdAt: new Date(),
             type: fieldPayload.type,
-            name:
-              fieldPayload.label.split(" ").join("_").toLocaleLowerCase() + "_" + fieldPayload.name,
+            name: buildFieldName(fieldPayload.label, fieldPayload.name),
           });
         }
       }
@@ -174,10 +184,7 @@ export const createForm = async (payload: FormSchema) => {
     } catch (e: any) {
       // Throwing rolls back the transaction and preserves the original cause.
       console.error("Form creation failed:", e.cause?.code, e.cause?.message || e.message);
-      throw createError({
-        statusCode: 500,
-        message: "Failed to create form. Please try again or contact support.",
-      });
+      throw toFormSaveError(e);
     }
   });
 };
@@ -245,6 +252,7 @@ export async function getFormById(formId: string, token?: string) {
   }
 }
 export const updateForm = async (formId: string, payload: FormSchema) => {
+  assertFormFits(payload);
   const { stores, pages, createdAt, updatedAt, ...formPayload } = payload;
 
   return db.transaction(async (tx) => {
@@ -255,7 +263,7 @@ export const updateForm = async (formId: string, payload: FormSchema) => {
       });
 
       if (!existingForm) {
-        throw new Error("Form not found");
+        throw createError({ statusCode: 404, message: "Form not found" });
       }
 
       // // Generate unique slug by appending user ID
@@ -350,8 +358,7 @@ export const updateForm = async (formId: string, payload: FormSchema) => {
               .set({
                 ...fieldData,
                 type: fieldPayload.type,
-                name:
-                  fieldPayload.label.split(" ").join("_").toLowerCase() + "_" + fieldPayload.name,
+                name: buildFieldName(fieldPayload.label, fieldPayload.name),
                 pageId: pageId, // Ensure field is linked to correct page
                 updatedAt: new Date(),
               })
@@ -369,8 +376,7 @@ export const updateForm = async (formId: string, payload: FormSchema) => {
                 ...fieldData,
                 pageId: pageId,
                 type: fieldPayload.type,
-                name:
-                  fieldPayload.label.split(" ").join("_").toLowerCase() + "_" + fieldPayload.name,
+                name: buildFieldName(fieldPayload.label, fieldPayload.name),
               })
               .returning();
 
@@ -563,8 +569,9 @@ export const updateForm = async (formId: string, payload: FormSchema) => {
       return updatedForm;
     } catch (e: any) {
       console.error("Error in updateForm transaction:", e);
-      tx.rollback();
-      throw new Error(e.message || "Failed to update form");
+      // Throwing rolls back the transaction. tx.rollback() would throw its own error here
+      // and hide the real one.
+      throw toFormSaveError(e);
     }
   });
 };
